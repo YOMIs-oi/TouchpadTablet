@@ -1,0 +1,16 @@
+# build / tool output
+diag.txt
+diag-progress.txt
+canvastest.txt
+canvasimg.txt
+picktest.txt
+*.log
+
+# local settings and diagnostics (created next to the exe when %APPDATA% is not writable)
+data/
+
+# editor / Visual Studio
+.vs/
+*.user
+bin/
+obj/
