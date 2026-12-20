@@ -8,7 +8,7 @@ namespace TouchpadTablet
     internal class MainForm : Form
     {
         private const int DesignWidth = 420;
-        private const int DesignHeight = 664;
+        private const int DesignHeight = 678;
 
         private readonly AppController _controller = new AppController();
 
@@ -16,7 +16,7 @@ namespace TouchpadTablet
         private ToggleSwitch _toggle;
         private Segmented _mode;
         private Segmented _locate;
-        private FlatSlider _smooth, _margin, _pressure;
+        private FlatSlider _smooth, _secondSlider, _pressure;
         private FlatButton _settingsButton, _testButton;
         private System.Windows.Forms.Timer _timer;
         private NotifyIcon _tray;
@@ -27,6 +27,10 @@ namespace TouchpadTablet
         private bool _designerReady;
         private bool _syncing;
         private readonly bool _startHidden;
+
+        private TrayState _lastTrayState = (TrayState)(-1);
+        private string _lastTrayText = "";
+        private string _lastPaintKey = "";
 
         public MainForm() : this(false) { }
 
@@ -62,14 +66,12 @@ namespace TouchpadTablet
             _controller.Message += OnControllerMessage;
             _controller.Settings.MonitorIndex = Math.Max(0, _controller.Settings.MonitorIndex);
 
-            bool conflict = false;
-            for (int i = 1; i <= 4; i++) if (!_controller.HotkeyOk[i]) conflict = true;
-            if (conflict)
+            if (_controller.HasHotkeyConflict)
             {
                 _toast = "有快捷键被其它程序占用，可在「更多设置」里改";
                 _toastUntil = DateTime.Now.AddSeconds(6);
             }
-            Sync();
+            Sync(true);
         }
 
         protected override void OnShown(EventArgs e)
@@ -77,9 +79,9 @@ namespace TouchpadTablet
             base.OnShown(e);
             ClientSize = new Size((int)Math.Round(DesignWidth * _s), (int)Math.Round(DesignHeight * _s));
             _controller.Start();
-            if (_startHidden) { Hide(); return; }
             if (_controller.Settings.StartEnabled) _controller.SetEnabled(true);
-            Sync();
+            if (_startHidden) { Hide(); return; }
+            Sync(true);
         }
 
         private void ApplyCorners()
@@ -92,6 +94,13 @@ namespace TouchpadTablet
                 Native.DwmSetWindowAttribute(Handle, Native.DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
             }
             catch { }
+        }
+
+        private double SecondSliderValueFromSettings()
+        {
+            if (_controller.Settings.MappingMode == 0)
+                return _controller.Settings.Margin / 0.15;
+            return (_controller.Settings.RelativeSensitivity - 0.3) / 2.7;
         }
 
         private void BuildControls()
@@ -109,7 +118,7 @@ namespace TouchpadTablet
             {
                 if (_syncing) return;
                 _controller.SwitchMode(_mode.SelectedIndex);
-                Sync();
+                Sync(true);
             };
             Controls.Add(_mode);
 
@@ -121,50 +130,63 @@ namespace TouchpadTablet
             {
                 if (_syncing) return;
                 _controller.Settings.MappingMode = _locate.SelectedIndex;
+                _controller.ReleasePointer(false);
                 _controller.ApplyTarget();
                 _controller.Settings.Save();
-                Invalidate();
+                Sync(true);
             };
             Controls.Add(_locate);
 
             _smooth = NewSlider(_controller.Settings.Smoothing);
             _smooth.ValueChanged += delegate
             {
+                if (_syncing) return;
                 _controller.Settings.Smoothing = _smooth.Value;
                 _controller.ApplySmoothing();
-                _controller.Settings.Save();
                 Invalidate();
             };
+            _smooth.ValueCommitted += delegate { if (!_syncing) _controller.Settings.Save(); };
             Controls.Add(_smooth);
 
-            _margin = NewSlider((_controller.Settings.Margin - 0.0) / 0.15);
-            _margin.ValueChanged += delegate
+            _secondSlider = NewSlider(SecondSliderValueFromSettings());
+            _secondSlider.ValueChanged += delegate
             {
-                _controller.Settings.Margin = _margin.Value * 0.15;
-                _controller.ApplyTarget();
-                _controller.Settings.Save();
+                if (_syncing) return;
+                if (_controller.Settings.MappingMode == 0)
+                {
+                    _controller.Settings.Margin = _secondSlider.Value * 0.15;
+                    _controller.ApplyTarget();
+                }
+                else
+                {
+                    _controller.Settings.RelativeSensitivity = 0.3 + _secondSlider.Value * 2.7;
+                }
                 Invalidate();
             };
-            Controls.Add(_margin);
+            _secondSlider.ValueCommitted += delegate { if (!_syncing) _controller.Settings.Save(); };
+            Controls.Add(_secondSlider);
 
             _pressure = NewSlider(_controller.Settings.FixedPressure / 1024.0);
             _pressure.ValueChanged += delegate
             {
-                _controller.Settings.FixedPressure = (int)Math.Round(_pressure.Value * 1024);
-                _controller.Settings.Save();
+                if (_syncing) return;
+                _controller.Settings.FixedPressure = Math.Max(1, (int)Math.Round(_pressure.Value * 1024));
                 Invalidate();
             };
+            _pressure.ValueCommitted += delegate { if (!_syncing) _controller.Settings.Save(); };
             Controls.Add(_pressure);
 
             _settingsButton = new FlatButton();
             _settingsButton.Text = "更多设置";
             _settingsButton.BackColor = Theme.Background;
+            _settingsButton.DesignHeight = 34f;
             _settingsButton.Click += delegate { OpenSettings(); };
             Controls.Add(_settingsButton);
 
             _testButton = new FlatButton();
             _testButton.Text = "自检";
             _testButton.BackColor = Theme.Background;
+            _testButton.DesignHeight = 34f;
             _testButton.Click += delegate { OpenSelfTest(); };
             Controls.Add(_testButton);
         }
@@ -181,41 +203,85 @@ namespace TouchpadTablet
 
         private void LayoutControls()
         {
-            _toggle.Bounds = new Rectangle(S(26), S(104), S(62), S(34));
-            _mode.Bounds = new Rectangle(S(16), S(260), S(388), S(38));
-            _locate.Bounds = new Rectangle(S(16), S(330), S(388), S(38));
-            _smooth.Bounds = new Rectangle(S(16), S(404), S(388), S(26));
-            _margin.Bounds = new Rectangle(S(16), S(460), S(388), S(26));
-            _pressure.Bounds = new Rectangle(S(16), S(516), S(388), S(26));
-            _settingsButton.Bounds = new Rectangle(S(210), S(590), S(94), S(34));
-            _testButton.Bounds = new Rectangle(S(312), S(590), S(92), S(34));
-        }
-
-        private void RegisterHotkey()
-        {
-            _controller.HotkeyWindow = Handle;
-            _controller.ReloadHotkeys();
+            _toggle.Bounds = new Rectangle(S(26), S(100), S(62), S(34));
+            _mode.Bounds = new Rectangle(S(16), S(268), S(388), S(38));
+            _locate.Bounds = new Rectangle(S(16), S(338), S(388), S(38));
+            _smooth.Bounds = new Rectangle(S(16), S(412), S(388), S(26));
+            _secondSlider.Bounds = new Rectangle(S(16), S(468), S(388), S(26));
+            _pressure.Bounds = new Rectangle(S(16), S(524), S(388), S(26));
+            _settingsButton.Bounds = new Rectangle(S(210), S(602), S(94), S(34));
+            _testButton.Bounds = new Rectangle(S(312), S(602), S(92), S(34));
         }
 
         private void CreateTray()
         {
             _tray = new NotifyIcon();
-            _tray.Icon = TrayIcon.Build(false);
+            _tray.Icon = TrayIcon.Build(TrayState.Off);
             _tray.Text = "触控板数位板";
             _tray.Visible = true;
             _tray.DoubleClick += delegate { RestoreWindow(); };
 
             ContextMenuStrip menu = new ContextMenuStrip();
-            menu.Items.Add("显示窗口", null, delegate { RestoreWindow(); });
+            ToolStripMenuItem miShow = new ToolStripMenuItem("显示窗口");
+            miShow.Click += delegate { RestoreWindow(); };
+
+            ToolStripMenuItem miToggle = new ToolStripMenuItem("开启数位板");
+            miToggle.Click += delegate { ToggleEnabled(); };
+
+            ToolStripMenuItem miPause = new ToolStripMenuItem("暂停画笔（临时用鼠标）");
+            miPause.Click += delegate { _controller.ToggleSuspended(); Sync(true); };
+
+            ToolStripMenuItem miAbs = new ToolStripMenuItem("绝对定位（整块映射）");
+            miAbs.Click += delegate
+            {
+                _controller.Settings.MappingMode = 0;
+                _controller.ReleasePointer(false);
+                _controller.ApplyTarget();
+                _controller.Settings.Save();
+                Sync(true);
+            };
+
+            ToolStripMenuItem miRel = new ToolStripMenuItem("相对定位（可抬手换位）");
+            miRel.Click += delegate
+            {
+                _controller.Settings.MappingMode = 1;
+                _controller.ReleasePointer(false);
+                _controller.ApplyTarget();
+                _controller.Settings.Save();
+                Sync(true);
+            };
+
+            ToolStripMenuItem miSettings = new ToolStripMenuItem("更多设置…");
+            miSettings.Click += delegate { RestoreWindow(); OpenSettings(); };
+
+            ToolStripMenuItem miTest = new ToolStripMenuItem("自检…");
+            miTest.Click += delegate { RestoreWindow(); OpenSelfTest(); };
+
+            ToolStripMenuItem miExit = new ToolStripMenuItem("退出");
+            miExit.Click += delegate { ExitApp(); };
+
+            menu.Items.Add(miShow);
             menu.Items.Add(new ToolStripSeparator());
-            ToolStripMenuItem toggle = new ToolStripMenuItem("开启 / 关闭");
-            toggle.Click += delegate { ToggleEnabled(); };
-            menu.Items.Add(toggle);
-            ToolStripMenuItem pause = new ToolStripMenuItem("暂停画笔（临时用鼠标）");
-            pause.Click += delegate { _controller.ToggleSuspended(); Sync(); };
-            menu.Items.Add(pause);
+            menu.Items.Add(miToggle);
+            menu.Items.Add(miPause);
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("退出", null, delegate { ExitApp(); });
+            menu.Items.Add(miAbs);
+            menu.Items.Add(miRel);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(miSettings);
+            menu.Items.Add(miTest);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(miExit);
+
+            menu.Opening += delegate
+            {
+                miToggle.Checked = _controller.Enabled;
+                miPause.Enabled = _controller.Enabled;
+                miPause.Checked = _controller.Enabled && _controller.Suspended;
+                miAbs.Checked = _controller.Settings.MappingMode == 0;
+                miRel.Checked = _controller.Settings.MappingMode == 1;
+            };
+
             _tray.ContextMenuStrip = menu;
         }
 
@@ -227,52 +293,94 @@ namespace TouchpadTablet
             {
                 _controller.Maintain();
                 if (_toast.Length > 0 && DateTime.Now > _toastUntil) _toast = "";
-                Sync();
+                Sync(false);
             };
             _timer.Start();
         }
 
         private void OnControllerState()
         {
+            if (IsDisposed) return;
             if (InvokeRequired) { BeginInvoke(new Action(OnControllerState)); return; }
-            Sync();
+            Sync(true);
         }
 
         private void OnControllerMessage(string text)
         {
+            if (IsDisposed) return;
             if (InvokeRequired) { BeginInvoke(new Action<string>(OnControllerMessage), text); return; }
             _toast = text;
             _toastUntil = DateTime.Now.AddSeconds(4);
-            Invalidate();
+            Sync(true);
         }
 
-        private void Sync()
+        private void Sync(bool forcePaint)
         {
-            if (!_designerReady || _syncing) return;
+            if (!_designerReady || _syncing || IsDisposed) return;
             _syncing = true;
-            try { SyncCore(); }
+            try { SyncCore(forcePaint); }
             finally { _syncing = false; }
         }
 
-        private void SyncCore()
+        private void SyncCore(bool forcePaint)
         {
             bool enabled = _controller.Enabled;
-            if (_toggle.Checked != enabled) _toggle.Checked = enabled;
+            bool suspended = enabled && _controller.Suspended;
 
+            if (_toggle.Checked != enabled) _toggle.Checked = enabled;
             if (_mode.SelectedIndex != _controller.Settings.Mode)
                 _mode.SelectedIndex = _controller.Settings.Mode;
             if (_locate.SelectedIndex != _controller.Settings.MappingMode)
                 _locate.SelectedIndex = _controller.Settings.MappingMode;
 
+            double expectedSmooth = _controller.Settings.Smoothing;
+            if (Math.Abs(_smooth.Value - expectedSmooth) > 0.002)
+                _smooth.Value = expectedSmooth;
+
+            double expectedSecond = SecondSliderValueFromSettings();
+            if (Math.Abs(_secondSlider.Value - expectedSecond) > 0.002)
+                _secondSlider.Value = expectedSecond;
+
+            double expectedPressure = _controller.Settings.FixedPressure / 1024.0;
+            if (Math.Abs(_pressure.Value - expectedPressure) > 0.002)
+                _pressure.Value = expectedPressure;
+
+            _pressure.Dimmed = _controller.Settings.Mode != 0;
+
             if (_tray != null)
             {
-                _tray.Icon = TrayIcon.Build(enabled && !_controller.Suspended);
-                string state = !enabled ? "已关闭" : (_controller.Suspended ? "已暂停" : "已开启");
+                TrayState trayState = !enabled ? TrayState.Off : (suspended ? TrayState.Paused : TrayState.Active);
+                if (trayState != _lastTrayState)
+                {
+                    _tray.Icon = TrayIcon.Build(trayState);
+                    _lastTrayState = trayState;
+                }
+                string state = !enabled ? "已关闭" : (suspended ? "已暂停" : "已开启");
                 string text = "触控板数位板 · " + state;
                 if (text.Length > 63) text = text.Substring(0, 63);
-                _tray.Text = text;
+                if (text != _lastTrayText)
+                {
+                    _tray.Text = text;
+                    _lastTrayText = text;
+                }
             }
-            Invalidate();
+
+            bool noFrameWarn = enabled && !suspended && _controller.Device != null &&
+                               !_controller.ReceivedAnyFrame && _controller.SecondsSinceEnable > 2.5;
+            string paintKey = (enabled ? "1" : "0") + (suspended ? "1" : "0") +
+                              (_controller.HasContact ? "1" : "0") +
+                              (_controller.HasHotkeyConflict ? "1" : "0") +
+                              (noFrameWarn ? "1" : "0") + "|" +
+                              _controller.ReportsPerSecond + "|" + _controller.ContactCount + "|" +
+                              _controller.Settings.Mode + "|" + _controller.Settings.MappingMode + "|" +
+                              _controller.Settings.PressureMode + "|" + (_controller.Settings.HoverMode ? "1" : "0") + "|" +
+                              _controller.DeviceName + "|" + _controller.TargetSummary() + "|" + _toast;
+
+            if (forcePaint || paintKey != _lastPaintKey)
+            {
+                _lastPaintKey = paintKey;
+                Invalidate();
+            }
         }
 
         private void ToggleEnabled()
@@ -284,7 +392,7 @@ namespace TouchpadTablet
                 _toast = _controller.LastError;
                 _toastUntil = DateTime.Now.AddSeconds(5);
             }
-            Sync();
+            Sync(true);
         }
 
         private void OpenSettings()
@@ -293,12 +401,7 @@ namespace TouchpadTablet
             {
                 dialog.ShowDialog(this);
             }
-            _toggle.Checked = _controller.Enabled;
-            _mode.SelectedIndex = _controller.Settings.Mode;
-            _smooth.Value = _controller.Settings.Smoothing;
-            _margin.Value = _controller.Settings.Margin / 0.15;
-            _pressure.Value = _controller.Settings.FixedPressure / 1024.0;
-            Sync();
+            Sync(true);
         }
 
         private void OpenSelfTest()
@@ -307,15 +410,16 @@ namespace TouchpadTablet
             {
                 dialog.ShowDialog(this);
             }
-            Sync();
+            Sync(true);
         }
 
-        private void RestoreWindow()
+        public void RestoreWindow()
         {
             Show();
             WindowState = FormWindowState.Normal;
             Activate();
             BringToFront();
+            Sync(true);
         }
 
         private void ExitApp()
@@ -345,8 +449,8 @@ namespace TouchpadTablet
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
-            if (_timer != null) _timer.Stop();
-            if (_tray != null) { _tray.Visible = false; _tray.Dispose(); }
+            if (_timer != null) { _timer.Stop(); _timer.Dispose(); _timer = null; }
+            if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; }
             _controller.Dispose();
             base.OnFormClosed(e);
         }
@@ -360,9 +464,17 @@ namespace TouchpadTablet
 
         protected override void WndProc(ref Message m)
         {
+            if (Program.ShowWindowMessage != 0 && m.Msg == Program.ShowWindowMessage)
+            {
+                RestoreWindow();
+                return;
+            }
             if (m.Msg == 0x0084) // WM_NCHITTEST
             {
-                Point p = PointToClient(new Point(m.LParam.ToInt32() & 0xFFFF, (m.LParam.ToInt32() >> 16) & 0xFFFF));
+                int lp = m.LParam.ToInt32();
+                int sx = (short)(lp & 0xFFFF);
+                int sy = (short)((lp >> 16) & 0xFFFF);
+                Point p = PointToClient(new Point(sx, sy));
                 if (p.Y < S(48))
                 {
                     if (TitleMinimize.Contains(p) || TitleClose.Contains(p)) { m.Result = (IntPtr)1; return; }
@@ -373,7 +485,7 @@ namespace TouchpadTablet
             else if (m.Msg == Native.WM_HOTKEY)
             {
                 _controller.HandleHotkey(m.WParam.ToInt32() - 0x5100);
-                Sync();
+                Sync(true);
                 return;
             }
             base.WndProc(ref m);
@@ -394,8 +506,11 @@ namespace TouchpadTablet
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
-            if (TitleClose.Contains(e.Location)) { Close(); return; }
-            if (TitleMinimize.Contains(e.Location)) { WindowState = FormWindowState.Minimized; return; }
+            if (e.Button == MouseButtons.Left)
+            {
+                if (TitleClose.Contains(e.Location)) { Close(); return; }
+                if (TitleMinimize.Contains(e.Location)) { WindowState = FormWindowState.Minimized; return; }
+            }
             base.OnMouseDown(e);
         }
 
@@ -421,21 +536,21 @@ namespace TouchpadTablet
 
         private void DrawTitleBar(Graphics g)
         {
-            DrawLogo(g, S: 16, y: 14);
+            DrawLogo(g);
 
             using (Font f = Theme.Font(10.5f, FontStyle.Bold))
-                Theme.Label(g, "触控板数位板", f, Theme.Text, 60, 15);
+                Theme.Label(g, "触控板数位板", f, Theme.Text, 56, 16);
 
-            // minimise / close
             DrawGlyph(g, TitleMinimize, _titleHover == 1, false);
             DrawGlyph(g, TitleClose, _titleHover == 2, true);
         }
 
-        private void DrawLogo(Graphics g, int S, int y)
+        private void DrawLogo(Graphics g)
         {
             RectangleF r = new RectangleF(16, 13, 30, 30);
+            using (GraphicsPath path = Theme.Round(r, 9f))
             using (LinearGradientBrush b = new LinearGradientBrush(r, Color.FromArgb(86, 148, 255), Color.FromArgb(58, 106, 214), 45f))
-                g.FillPath(b, Theme.Round(r, 9f));
+                g.FillPath(b, path);
 
             using (Pen pen = new Pen(Color.White, 2.4f))
             {
@@ -476,7 +591,7 @@ namespace TouchpadTablet
 
         private void DrawCard(Graphics g)
         {
-            RectangleF card = new RectangleF(12, 54, 396, 172);
+            RectangleF card = new RectangleF(12, 54, 396, 182);
             using (GraphicsPath p = Theme.Round(card, 14f))
             {
                 using (SolidBrush b = new SolidBrush(Theme.Card)) g.FillPath(b, p);
@@ -484,21 +599,39 @@ namespace TouchpadTablet
             }
 
             using (Font f = Theme.Font(10f, FontStyle.Bold))
-                Theme.Label(g, "触控板 → 数位板", f, Theme.Text, 26, 70);
+                Theme.Label(g, "触控板 → 数位板", f, Theme.Text, 26, 68);
 
             bool enabled = _controller.Enabled;
             bool suspended = enabled && _controller.Suspended;
+
+            // Live contact indicator dot (top-right of card header, always unobstructed)
+            if (enabled && !suspended)
+            {
+                if (_controller.HasContact)
+                {
+                    using (SolidBrush glow = new SolidBrush(Color.FromArgb(75, Theme.Good)))
+                        g.FillEllipse(glow, 381, 70, 14, 14);
+                    using (SolidBrush dot = new SolidBrush(Theme.Good))
+                        g.FillEllipse(dot, 384, 73, 8, 8);
+                }
+                else
+                {
+                    using (SolidBrush dot = new SolidBrush(Color.FromArgb(58, 66, 82)))
+                        g.FillEllipse(dot, 385, 74, 6, 6);
+                }
+            }
+
             string state = !enabled ? "已关闭" : (suspended ? "已暂停 · 鼠标" : (_controller.Device == null ? "未就绪" : "已开启"));
             Color stateColor = !enabled ? Theme.Muted : (suspended ? Theme.Warn : (_controller.Device == null ? Theme.Warn : Theme.Good));
 
             using (Font f = Theme.Font(suspended ? 13.5f : 15f, FontStyle.Bold))
-                Theme.Label(g, state, f, stateColor, 100, 106);
+                Theme.Label(g, state, f, stateColor, 100, 100);
 
             string sub;
             if (_toast.Length > 0)
                 sub = _toast;
             else if (!enabled)
-                sub = "按 " + _controller.HotkeyText() + " 或点右侧开关";
+                sub = "按 " + _controller.HotkeyText() + " 或点左侧开关";
             else if (suspended)
                 sub = "触控板已交还鼠标 · 按 " + _controller.PauseHotkeyText() + " 继续画";
             else if (_controller.Device == null)
@@ -506,7 +639,7 @@ namespace TouchpadTablet
             else if (!_controller.ReceivedAnyFrame && _controller.SecondsSinceEnable > 2.5)
                 sub = "未收到触控板报文 —— 请用手指在触控板上滑动";
             else if (_controller.ReportsPerSecond == 0)
-                sub = "就绪 · 等待手指";
+                sub = _controller.Settings.HoverMode ? "就绪 · 悬停移动，按压落笔" : "就绪 · 等待手指";
             else
                 sub = _controller.ReportsPerSecond + " 次/秒 · 触点 " + _controller.ContactCount +
                       (_controller.Settings.Mode == 0 ? " · 笔" : " · 鼠标");
@@ -514,24 +647,21 @@ namespace TouchpadTablet
             bool warnSub = _toast.Length > 0 ||
                            (enabled && !suspended && _controller.Device != null &&
                             !_controller.ReceivedAnyFrame && _controller.SecondsSinceEnable > 2.5);
-            using (Font f = Theme.Font(8.8f, FontStyle.Regular))
-                Theme.Label(g, sub, f, warnSub ? Theme.Warn : Theme.Muted, 100, 138);
-
-            if (enabled && _controller.HasContact)
-            {
-                using (SolidBrush b = new SolidBrush(Color.FromArgb(80, Theme.Good)))
-                    g.FillEllipse(b, 78, 112, 10, 10);
-                using (SolidBrush b = new SolidBrush(Theme.Good))
-                    g.FillEllipse(b, 80, 114, 6, 6);
-            }
+            using (Font f = Theme.Font(8.6f, FontStyle.Regular))
+                Theme.Label(g, sub, f, warnSub ? Theme.Warn : Theme.Muted, 100, 132);
 
             using (Pen pen = new Pen(Theme.CardBorder, 1f))
-                g.DrawLine(pen, 26, 172, 394, 172);
+                g.DrawLine(pen, 26, 166, 394, 166);
 
-            using (Font f = Theme.Font(8.6f, FontStyle.Regular))
+            using (Font f = Theme.Font(8.4f, FontStyle.Regular))
             {
-                Theme.Label(g, "设备", f, Theme.Dim, 26, 186);
-                Theme.Label(g, _controller.DeviceName, f, Color.FromArgb(196, 203, 216), 72, 186);
+                Theme.Label(g, "设备", f, Theme.Dim, 26, 178);
+                Theme.Label(g, _controller.DeviceName, f, Color.FromArgb(196, 203, 216), 70, 178);
+
+                Theme.Label(g, "区域", f, Theme.Dim, 26, 202);
+                string area = _controller.TargetSummary();
+                if (_controller.Settings.HoverMode) area += " · 悬停按压";
+                Theme.Label(g, area, f, Color.FromArgb(164, 174, 192), 70, 202);
             }
         }
 
@@ -539,20 +669,40 @@ namespace TouchpadTablet
         {
             using (Font labelFont = Theme.Font(8.8f, FontStyle.Regular))
             {
-                Theme.Label(g, "模式", labelFont, Theme.Muted, 16, 242);
-                Theme.Label(g, "定位", labelFont, Theme.Muted, 16, 312);
+                Theme.Label(g, "模式", labelFont, Theme.Muted, 16, 250);
+                Theme.Label(g, "定位", labelFont, Theme.Muted, 16, 320);
 
-                DrawSliderLabel(g, "平滑", _smooth.Value, 382, labelFont, 100);
-                DrawSliderLabel(g, "边缘留白", _margin.Value, 438, labelFont, 15);
-                DrawSliderLabel(g, "压感强度", _pressure.Value, 494, labelFont, 100);
+                // Slider 1: Smoothing
+                int smoothPct = (int)Math.Round(_smooth.Value * 100);
+                DrawSliderHeader(g, "平滑", smoothPct == 0 ? "原始" : (smoothPct + "%"), 390, labelFont, false);
+
+                // Slider 2: Margin (absolute) OR Sensitivity (relative)
+                if (_controller.Settings.MappingMode == 0)
+                {
+                    int marginPct = (int)Math.Round(_controller.Settings.Margin * 100);
+                    DrawSliderHeader(g, "边缘留白", marginPct + "%", 446, labelFont, false);
+                }
+                else
+                {
+                    string sensText = _controller.Settings.RelativeSensitivity.ToString("0.0") + "×";
+                    DrawSliderHeader(g, "移动灵敏度", sensText, 446, labelFont, false);
+                }
+
+                // Slider 3: Pressure
+                bool mouseMode = _controller.Settings.Mode != 0;
+                string pLabel = mouseMode ? "压感强度（鼠标模式无压感）"
+                              : (_controller.Settings.PressureMode == 2 ? "压感增益（硬件压感）"
+                              : (_controller.Settings.PressureMode == 1 ? "压感强度（跟随笔速）" : "压感强度"));
+                int pPct = (int)Math.Round(_pressure.Value * 100);
+                DrawSliderHeader(g, pLabel, mouseMode ? "-" : (pPct + "%"), 502, labelFont, mouseMode);
             }
         }
 
-        private void DrawSliderLabel(Graphics g, string name, double value, float y, Font labelFont, double displayScale)
+        private void DrawSliderHeader(Graphics g, string name, string valueText, float y, Font labelFont, bool dimmed)
         {
-            Theme.Label(g, name, labelFont, Theme.Muted, 16, y);
+            Theme.Label(g, name, labelFont, dimmed ? Theme.Dim : Theme.Muted, 16, y);
             using (Font valueFont = Theme.Font(8.8f, FontStyle.Bold))
-                Theme.TextRight(g, (int)Math.Round(value * displayScale) + "%", valueFont, Color.FromArgb(170, 178, 194), 404, y);
+                Theme.TextRight(g, valueText, valueFont, dimmed ? Theme.Dim : Color.FromArgb(170, 178, 194), 404, y);
         }
 
         private void DrawFooter(Graphics g)
@@ -561,18 +711,21 @@ namespace TouchpadTablet
             {
                 Color ok = Theme.Dim;
                 Color bad = Theme.Warn;
-                bool allOk = true;
-                for (int i = 1; i <= 4; i++) if (!_controller.HotkeyOk[i]) allOk = false;
 
-                string line1 = _controller.HotkeyText() + " 开关　" + _controller.PauseHotkeyText() + " 暂停";
-                string line2 = _controller.MappingHotkeyText() + " 换定位　" + _controller.ModeHotkeyText() + " 换模式";
-                Theme.Label(g, line1, f, allOk ? ok : bad, 16, 552);
-                Theme.Label(g, line2, f, allOk ? ok : bad, 16, 566);
+                string s1 = _controller.HotkeyText() + " 开关";
+                string s2 = _controller.PauseHotkeyText() + " 暂停";
+                string s3 = _controller.MappingHotkeyText() + " 换定位";
+                string s4 = _controller.ModeHotkeyText() + " 换模式";
+
+                Theme.Label(g, s1, f, _controller.HotkeyOk[AppController.HkToggle] ? ok : bad, 16, 560);
+                Theme.Label(g, s2, f, _controller.HotkeyOk[AppController.HkPause] ? ok : bad, 212, 560);
+                Theme.Label(g, s3, f, _controller.HotkeyOk[AppController.HkMapping] ? ok : bad, 16, 576);
+                Theme.Label(g, s4, f, _controller.HotkeyOk[AppController.HkMode] ? ok : bad, 212, 576);
             }
 
             using (Font f = Theme.Font(7.4f, FontStyle.Regular))
-                Theme.TextCenter(g, "Made by LinJC with DeepSeek HARNESS", f,
-                    Color.FromArgb(84, 92, 108), new RectangleF(0, 634, DesignWidth, 14));
+                Theme.TextCenter(g, "Made by LinJC with DeepSeek HARNESS · v1.1", f,
+                    Color.FromArgb(84, 92, 108), new RectangleF(0, 648, DesignWidth, 14));
         }
     }
 }

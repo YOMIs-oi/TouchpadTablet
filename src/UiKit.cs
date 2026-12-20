@@ -60,7 +60,12 @@ namespace TouchpadTablet
         {
             GraphicsPath path = new GraphicsPath();
             float d = radius * 2;
-            if (radius <= 0.5f) { path.AddRectangle(rect); return path; }
+            if (radius <= 0.5f || rect.Width <= d || rect.Height <= d)
+            {
+                float r = Math.Min(radius, Math.Min(rect.Width, rect.Height) / 2f);
+                if (r <= 0.5f) { path.AddRectangle(rect); return path; }
+                d = r * 2;
+            }
             path.AddArc(rect.Left, rect.Top, d, d, 180, 90);
             path.AddArc(rect.Right - d, rect.Top, d, d, 270, 90);
             path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
@@ -98,12 +103,13 @@ namespace TouchpadTablet
 
         public static void TextCenter(Graphics g, string text, Font font, Color color, RectangleF rect)
         {
-            StringFormat sf = new StringFormat();
-            sf.Alignment = StringAlignment.Center;
-            sf.LineAlignment = StringAlignment.Center;
-            using (SolidBrush b = new SolidBrush(color))
-                g.DrawString(text, font, b, rect, sf);
-            sf.Dispose();
+            using (StringFormat sf = new StringFormat())
+            {
+                sf.Alignment = StringAlignment.Center;
+                sf.LineAlignment = StringAlignment.Center;
+                using (SolidBrush b = new SolidBrush(color))
+                    g.DrawString(text, font, b, rect, sf);
+            }
         }
     }
 
@@ -172,9 +178,9 @@ namespace TouchpadTablet
 
             Color off = _hover ? Color.FromArgb(58, 64, 78) : Color.FromArgb(48, 53, 65);
             Color on = Color.FromArgb(
-                (int)(Color.FromArgb(58, 64, 78).R + (Theme.Accent.R - 58) * _anim),
-                (int)(Color.FromArgb(58, 64, 78).G + (Theme.Accent.G - 64) * _anim),
-                (int)(Color.FromArgb(58, 64, 78).B + (Theme.Accent.B - 78) * _anim));
+                (int)(58 + (Theme.Accent.R - 58) * _anim),
+                (int)(64 + (Theme.Accent.G - 64) * _anim),
+                (int)(78 + (Theme.Accent.B - 78) * _anim));
             if (_anim <= 0.001f) on = off;
 
             Theme.FillRound(g, pill, radius, on);
@@ -187,18 +193,25 @@ namespace TouchpadTablet
             using (SolidBrush b = new SolidBrush(_anim > 0.5f ? Color.White : Color.FromArgb(196, 203, 216)))
                 g.FillEllipse(b, knobRect);
         }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _timer != null) { _timer.Stop(); _timer.Dispose(); }
+            base.Dispose(disposing);
+        }
     }
 
     internal class FlatSlider : Control
     {
-        private const float DesignWidth = 368f;
         private const float DesignHeight = 26f;
 
         private double _value;
         private bool _dragging;
         private bool _hover;
+        private bool _dimmed;
 
         public event EventHandler ValueChanged;
+        public event EventHandler ValueCommitted;
 
         public FlatSlider()
         {
@@ -206,6 +219,12 @@ namespace TouchpadTablet
             BackColor = Color.Transparent;
             Size = new Size(368, 26);
             Cursor = Cursors.Hand;
+        }
+
+        public bool Dimmed
+        {
+            get { return _dimmed; }
+            set { if (_dimmed == value) return; _dimmed = value; Invalidate(); }
         }
 
         public double Value
@@ -222,16 +241,23 @@ namespace TouchpadTablet
             }
         }
 
+        private void RaiseCommitted()
+        {
+            EventHandler h = ValueCommitted;
+            if (h != null) h(this, EventArgs.Empty);
+        }
+
         private void SetFromMouse(int x)
         {
-            float s = Width / DesignWidth;
-            float pad = 9f * s;
+            float s = Height / DesignHeight;
+            float pad = 10f * s;
             double t = (x - pad) / Math.Max(1.0, Width - 2 * pad);
             Value = t;
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
+            if (e.Button != MouseButtons.Left) return;
             _dragging = true;
             SetFromMouse(e.X);
             base.OnMouseDown(e);
@@ -247,8 +273,21 @@ namespace TouchpadTablet
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
-            _dragging = false;
+            if (_dragging)
+            {
+                _dragging = false;
+                Invalidate();
+                RaiseCommitted();
+            }
             base.OnMouseUp(e);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            double step = e.Delta > 0 ? 0.05 : -0.05;
+            Value = _value + step;
+            RaiseCommitted();
+            base.OnMouseWheel(e);
         }
 
         protected override void OnMouseLeave(EventArgs e)
@@ -262,29 +301,39 @@ namespace TouchpadTablet
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            float s = Width / DesignWidth;
-            g.ScaleTransform(s, 1f);
+            float s = Height / DesignHeight;
+            if (s <= 0.01f) s = 1f;
+            g.ScaleTransform(s, s);
 
-            float pad = 9f;
+            float logicalW = Width / s;
+            float pad = 10f;
             float cy = DesignHeight / 2f;
-            RectangleF track = new RectangleF(pad, cy - 2f, DesignWidth - pad * 2, 4f);
+            float trackW = Math.Max(1f, logicalW - pad * 2);
+
+            RectangleF track = new RectangleF(pad, cy - 2f, trackW, 4f);
             Theme.FillRound(g, track, 2f, Theme.Track);
 
-            float knobX = pad + (float)(_value * (DesignWidth - pad * 2));
-            RectangleF fill = new RectangleF(pad, cy - 2f, Math.Max(0.1f, knobX - pad), 4f);
-            Theme.FillRound(g, fill, 2f, Theme.Accent);
+            float knobX = pad + (float)(_value * trackW);
+            float fillW = Math.Max(0f, knobX - pad);
+            if (fillW > 0.5f)
+            {
+                Color accent = _dimmed ? Color.FromArgb(84, 96, 118) : Theme.Accent;
+                Theme.FillRound(g, new RectangleF(pad, cy - 2f, fillW, 4f), 2f, accent);
+            }
 
-            float r = _hover || _dragging ? 9f : 8f;
-            using (SolidBrush b = new SolidBrush(Color.White))
+            float r = _hover || _dragging ? 8.2f : 7.2f;
+            Color knobColor = _dimmed ? Color.FromArgb(145, 152, 166) : Color.White;
+            using (SolidBrush shadow = new SolidBrush(Color.FromArgb(55, 0, 0, 0)))
+                g.FillEllipse(shadow, new RectangleF(knobX - r, cy - r + 0.8f, r * 2, r * 2));
+            using (SolidBrush b = new SolidBrush(knobColor))
                 g.FillEllipse(b, new RectangleF(knobX - r, cy - r, r * 2, r * 2));
-            using (Pen p = new Pen(Theme.AccentDark, 0.8f))
+            using (Pen p = new Pen(_dimmed ? Theme.CardBorder : Theme.AccentDark, 0.9f))
                 g.DrawEllipse(p, new RectangleF(knobX - r, cy - r, r * 2, r * 2));
         }
     }
 
     internal class Segmented : Control
     {
-        private const float DesignWidth = 368f;
         private const float DesignHeight = 38f;
 
         private string[] _items = new string[0];
@@ -304,7 +353,12 @@ namespace TouchpadTablet
         public string[] Items
         {
             get { return _items; }
-            set { _items = value ?? new string[0]; Invalidate(); }
+            set
+            {
+                _items = value ?? new string[0];
+                if (_items.Length > 0 && _selected >= _items.Length) _selected = _items.Length - 1;
+                Invalidate();
+            }
         }
 
         public int SelectedIndex
@@ -312,6 +366,7 @@ namespace TouchpadTablet
             get { return _selected; }
             set
             {
+                if (_items.Length == 0) return;
                 int v = Math.Max(0, Math.Min(_items.Length - 1, value));
                 if (v == _selected) return;
                 _selected = v;
@@ -340,6 +395,7 @@ namespace TouchpadTablet
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
+            if (e.Button != MouseButtons.Left) return;
             int i = HitTest(e.X);
             if (i >= 0) SelectedIndex = i;
             base.OnMouseDown(e);
@@ -349,17 +405,20 @@ namespace TouchpadTablet
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            float s = Width / DesignWidth;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            float s = Height / DesignHeight;
+            if (s <= 0.01f) s = 1f;
             g.ScaleTransform(s, s);
 
-            Theme.FillRound(g, new RectangleF(0, 0, DesignWidth, DesignHeight), 10f, Theme.Card);
+            float logicalW = Width / s;
+            Theme.FillRound(g, new RectangleF(0, 0, logicalW, DesignHeight), 10f, Theme.Card);
 
             if (_items.Length == 0) return;
-            float slot = DesignWidth / _items.Length;
+            float slot = logicalW / _items.Length;
             RectangleF sel = new RectangleF(_selected * slot + 3, 3, slot - 6, DesignHeight - 6);
             Theme.FillRound(g, sel, 8f, Theme.AccentDark);
 
-            using (Font font = Theme.Font(9.5f, FontStyle.Regular))
+            using (Font font = Theme.Font(_items.Length >= 4 ? 8.8f : 9.4f, FontStyle.Regular))
             {
                 for (int i = 0; i < _items.Length; i++)
                 {
@@ -375,7 +434,7 @@ namespace TouchpadTablet
     {
         private bool _hover;
         private bool _primary;
-        public float DesignHeight = 40f;
+        public float DesignHeight = 36f;
 
         public FlatButton()
         {
@@ -397,7 +456,9 @@ namespace TouchpadTablet
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
             float s = Height / DesignHeight;
+            if (s <= 0.01f) s = 1f;
             g.ScaleTransform(s, s);
 
             RectangleF r = new RectangleF(0.5f, 0.5f, Width / s - 1, DesignHeight - 1);
@@ -411,7 +472,7 @@ namespace TouchpadTablet
                 Theme.DrawRound(g, r, 9f, Theme.CardBorder, 1f);
             }
 
-            using (Font font = Theme.Font(9.5f, FontStyle.Regular))
+            using (Font font = Theme.Font(9.2f, FontStyle.Regular))
             {
                 Color c = _primary ? Color.White : (_hover ? Theme.Text : Color.FromArgb(196, 203, 216));
                 Theme.TextCenter(g, Text, font, c, new RectangleF(0, 0, Width / s, DesignHeight));
@@ -425,9 +486,11 @@ namespace TouchpadTablet
         private int _modifiers;
         private int _key;
         private bool _capturing;
+        private bool _hasError;
 
         public event EventHandler Changed;
         public event EventHandler CaptureStarted;
+        public event EventHandler CaptureEnded;
 
         public HotkeyBox()
         {
@@ -442,6 +505,7 @@ namespace TouchpadTablet
         public int Modifiers { get { return _modifiers; } set { _modifiers = value; Invalidate(); } }
         public int Key { get { return _key; } set { _key = value; Invalidate(); } }
         public bool Capturing { get { return _capturing; } }
+        public bool HasError { get { return _hasError; } set { if (_hasError == value) return; _hasError = value; Invalidate(); } }
 
         public void BeginCapture()
         {
@@ -458,6 +522,8 @@ namespace TouchpadTablet
             if (!_capturing) return;
             _capturing = false;
             Invalidate();
+            EventHandler h = CaptureEnded;
+            if (h != null) h(this, EventArgs.Empty);
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -504,24 +570,33 @@ namespace TouchpadTablet
             Invalidate();
             EventHandler h = Changed;
             if (h != null) h(this, EventArgs.Empty);
+            EventHandler end = CaptureEnded;
+            if (end != null) end(this, EventArgs.Empty);
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
             g.Clear(BackColor);
             float s = Height / DesignHeight;
+            if (s <= 0.01f) s = 1f;
             g.ScaleTransform(s, s);
 
             RectangleF r = new RectangleF(0.5f, 0.5f, Width / s - 1f, DesignHeight - 1f);
-            Theme.FillRound(g, r, 8f, _capturing ? Color.FromArgb(40, 52, 74) : Color.FromArgb(32, 36, 45));
-            Theme.DrawRound(g, r, 8f, _capturing ? Theme.Accent : Color.FromArgb(64, 71, 86), 1f);
+            Color fill = _capturing ? Color.FromArgb(40, 52, 74)
+                       : (_hasError ? Color.FromArgb(50, 34, 30) : Color.FromArgb(32, 36, 45));
+            Color border = _capturing ? Theme.Accent
+                         : (_hasError ? Theme.Warn : Color.FromArgb(64, 71, 86));
+
+            Theme.FillRound(g, r, 8f, fill);
+            Theme.DrawRound(g, r, 8f, border, 1f);
 
             string text = _capturing ? "请按下快捷键…" : AppController.FormatHotkey(_modifiers, _key);
+            Color textColor = _capturing ? Color.FromArgb(150, 190, 255) : (_hasError ? Theme.Warn : Theme.Text);
             using (Font f = Theme.Font(8.8f, FontStyle.Regular))
-                Theme.TextCenter(g, text, f, _capturing ? Color.FromArgb(150, 190, 255) : Theme.Text,
-                    new RectangleF(0, 0, Width / s, DesignHeight));
+                Theme.TextCenter(g, text, f, textColor, new RectangleF(0, 0, Width / s, DesignHeight));
         }
     }
 }

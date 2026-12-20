@@ -10,7 +10,9 @@ namespace TouchpadTablet
 {
     internal static class AppPaths
     {
+        private static readonly object _logLock = new object();
         private static string _dir;
+        private const long MaxLogBytes = 512 * 1024;
 
         public static string Dir
         {
@@ -50,27 +52,41 @@ namespace TouchpadTablet
 
         public static void Log(string message)
         {
-            try
+            lock (_logLock)
             {
-                File.AppendAllText(LogFile,
-                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  " + message + Environment.NewLine,
-                    new UTF8Encoding(false));
+                try
+                {
+                    string path = LogFile;
+                    FileInfo fi = new FileInfo(path);
+                    if (fi.Exists && fi.Length > MaxLogBytes)
+                    {
+                        string backup = path + ".old";
+                        if (File.Exists(backup)) File.Delete(backup);
+                        File.Move(path, backup);
+                    }
+                    File.AppendAllText(path,
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  " + message + Environment.NewLine,
+                        new UTF8Encoding(false));
+                }
+                catch { }
             }
-            catch { }
         }
     }
 
     internal class Settings
     {
-        public int Mode;                 // 0 = pen (Windows Ink), 1 = mouse
-        public double Smoothing = 0.55;  // 0 = raw, 1 = very smooth
-        public double Margin = 0.03;     // dead border around the touchpad, fraction
+        public int Mode;                      // 0 = pen (Windows Ink), 1 = mouse
+        public double Smoothing = 0.55;       // 0 = raw, 1 = very smooth
+        public double Margin = 0.03;          // dead border around the touchpad, fraction (0..0.15)
+        public double RelativeSensitivity = 1.0; // relative cursor multiplier (0.3..3.0)
         public bool KeepAspect = true;
         public bool BlockNativeMouse = true;
-        public int PressureMode;         // 0 = fixed, 1 = follow speed
-        public int FixedPressure = 620;  // 0..1024
+        public bool PalmRejection = true;     // ignore low-confidence (palm) touches
+        public bool HoverMode;                // false = touch to draw, true = hover + press clickpad to draw
+        public int PressureMode;              // 0 = fixed, 1 = follow speed, 2 = hardware pressure/area
+        public int FixedPressure = 620;       // 1..1024
         public int MonitorIndex;
-        public int MappingMode = 1;      // 0 = absolute (1:1 tablet), 1 = relative (lift and re-place freely)
+        public int MappingMode = 1;           // 0 = absolute (1:1 tablet), 1 = relative (lift and re-place freely)
 
         // drawing target: 0 = whole monitor, 1 = follow a window's client area, 2 = custom rect
         public int TargetMode;
@@ -79,14 +95,27 @@ namespace TouchpadTablet
         public bool StartWithWindows;
         public bool MinimizeToTray = true;
         public bool StartEnabled;
-        public int HotkeyModifiers = 0x0003; // Ctrl + Alt
-        public int HotkeyKey = 0x44;         // 'D' - toggle drawing
-        public int PauseHotkeyModifiers = 0x0003; // Ctrl + Alt
-        public int PauseHotkeyKey = 0x4D;         // 'M' - temporary mouse
+        public int HotkeyModifiers = 0x0003;        // Ctrl + Alt
+        public int HotkeyKey = 0x44;                // 'D' - toggle drawing
+        public int PauseHotkeyModifiers = 0x0003;   // Ctrl + Alt
+        public int PauseHotkeyKey = 0x4D;           // 'M' - temporary mouse
         public int MappingHotkeyModifiers = 0x0003; // Ctrl + Alt
         public int MappingHotkeyKey = 0x4C;         // 'L' - absolute / relative
         public int ModeHotkeyModifiers = 0x0003;    // Ctrl + Alt
         public int ModeHotkeyKey = 0x50;            // 'P' - pen / mouse
+
+        public void Clamp()
+        {
+            Mode = Math.Max(0, Math.Min(1, Mode));
+            Smoothing = Math.Max(0.0, Math.Min(1.0, Smoothing));
+            Margin = Math.Max(0.0, Math.Min(0.15, Margin));
+            RelativeSensitivity = Math.Max(0.3, Math.Min(3.0, RelativeSensitivity));
+            PressureMode = Math.Max(0, Math.Min(2, PressureMode));
+            FixedPressure = Math.Max(1, Math.Min(1024, FixedPressure));
+            MonitorIndex = Math.Max(0, MonitorIndex);
+            MappingMode = Math.Max(0, Math.Min(1, MappingMode));
+            TargetMode = Math.Max(0, Math.Min(2, TargetMode));
+        }
 
         public void Load()
         {
@@ -106,8 +135,11 @@ namespace TouchpadTablet
                         case "Mode": Mode = Int(val); break;
                         case "Smoothing": Smoothing = Dbl(val); break;
                         case "Margin": Margin = Dbl(val); break;
+                        case "RelativeSensitivity": RelativeSensitivity = Dbl(val); break;
                         case "KeepAspect": KeepAspect = Bool(val); break;
                         case "BlockNativeMouse": BlockNativeMouse = Bool(val); break;
+                        case "PalmRejection": PalmRejection = Bool(val); break;
+                        case "HoverMode": HoverMode = Bool(val); break;
                         case "PressureMode": PressureMode = Int(val); break;
                         case "FixedPressure": FixedPressure = Int(val); break;
                         case "MonitorIndex": MonitorIndex = Int(val); break;
@@ -131,12 +163,14 @@ namespace TouchpadTablet
                         case "ModeHotkeyKey": ModeHotkeyKey = Int(val); break;
                     }
                 }
+                Clamp();
             }
             catch (Exception ex) { AppPaths.Log("settings load failed: " + ex.Message); }
         }
 
         public void Save()
         {
+            Clamp();
             try
             {
                 StringBuilder sb = new StringBuilder();
@@ -144,8 +178,11 @@ namespace TouchpadTablet
                 sb.AppendLine("Mode=" + Mode);
                 sb.AppendLine("Smoothing=" + Smoothing.ToString("0.###", CultureInfo.InvariantCulture));
                 sb.AppendLine("Margin=" + Margin.ToString("0.###", CultureInfo.InvariantCulture));
+                sb.AppendLine("RelativeSensitivity=" + RelativeSensitivity.ToString("0.###", CultureInfo.InvariantCulture));
                 sb.AppendLine("KeepAspect=" + KeepAspect);
                 sb.AppendLine("BlockNativeMouse=" + BlockNativeMouse);
+                sb.AppendLine("PalmRejection=" + PalmRejection);
+                sb.AppendLine("HoverMode=" + HoverMode);
                 sb.AppendLine("PressureMode=" + PressureMode);
                 sb.AppendLine("FixedPressure=" + FixedPressure);
                 sb.AppendLine("MonitorIndex=" + MonitorIndex);
@@ -195,17 +232,28 @@ namespace TouchpadTablet
     /// <summary>One Euro filter: low latency while moving fast, strong smoothing while slow.</summary>
     internal class OneEuroFilter
     {
-        private readonly double _minCutoff;
-        private readonly double _beta;
-        private readonly double _dCutoff;
+        private double _minCutoff;
+        private double _beta;
+        private double _dCutoff;
         private bool _started;
         private double _x, _dx;
 
+        public double MinCutoff { get { return _minCutoff; } }
+        public double Beta { get { return _beta; } }
+
         public OneEuroFilter(double minCutoff, double beta, double dCutoff)
         {
-            _minCutoff = minCutoff;
-            _beta = beta;
-            _dCutoff = dCutoff;
+            _minCutoff = Math.Max(0.05, minCutoff);
+            _beta = Math.Max(0.0, beta);
+            _dCutoff = Math.Max(0.1, dCutoff);
+        }
+
+        public void Configure(double minCutoff, double beta, double dCutoff)
+        {
+            _minCutoff = Math.Max(0.05, minCutoff);
+            _beta = Math.Max(0.0, beta);
+            _dCutoff = Math.Max(0.1, dCutoff);
+            Reset();
         }
 
         public void Reset() { _started = false; }
@@ -282,6 +330,7 @@ namespace TouchpadTablet
         public double Margin = 0.03;
         public int SrcMaxX = 1;
         public int SrcMaxY = 1;
+        public double PhysicalAspect; // > 0 if physical W/H is known from HID descriptor
 
         private double _scaleX = 1, _scaleY = 1, _offsetX, _offsetY;
 
@@ -292,27 +341,42 @@ namespace TouchpadTablet
         {
             double mx = SrcMaxX * Margin;
             double my = SrcMaxY * Margin;
-            double srcW = Math.Max(1, SrcMaxX - 2 * mx);
-            double srcH = Math.Max(1, SrcMaxY - 2 * my);
+            double srcW = Math.Max(1.0, SrcMaxX - 2 * mx);
+            double srcH = Math.Max(1.0, SrcMaxY - 2 * my);
 
-            double sx = Target.Width / srcW;
-            double sy = Target.Height / srcH;
+            double mappedW = Math.Max(1.0, Target.Width);
+            double mappedH = Math.Max(1.0, Target.Height);
 
             if (KeepAspect)
             {
-                double s = Math.Min(sx, sy);
-                sx = s; sy = s;
+                double padAspect = PhysicalAspect > 0.1 ? PhysicalAspect : (srcW / srcH);
+                double targetAspect = mappedW / mappedH;
+                if (targetAspect > padAspect)
+                {
+                    mappedW = mappedH * padAspect;
+                }
+                else
+                {
+                    mappedH = mappedW / padAspect;
+                }
             }
-            _scaleX = sx;
-            _scaleY = sy;
-            _offsetX = Target.Left + (Target.Width - srcW * sx) / 2.0 - mx * sx;
-            _offsetY = Target.Top + (Target.Height - srcH * sy) / 2.0 - my * sy;
+
+            _scaleX = mappedW / srcW;
+            _scaleY = mappedH / srcH;
+            _offsetX = Target.Left + (Target.Width - mappedW) / 2.0 - mx * _scaleX;
+            _offsetY = Target.Top + (Target.Height - mappedH) / 2.0 - my * _scaleY;
         }
 
         public void Map(int x, int y, out double screenX, out double screenY)
         {
-            screenX = _offsetX + x * _scaleX;
-            screenY = _offsetY + y * _scaleY;
+            double sx = _offsetX + x * _scaleX;
+            double sy = _offsetY + y * _scaleY;
+            if (sx < Target.Left) sx = Target.Left;
+            if (sy < Target.Top) sy = Target.Top;
+            if (sx > Target.Right - 1) sx = Target.Right - 1;
+            if (sy > Target.Bottom - 1) sy = Target.Bottom - 1;
+            screenX = sx;
+            screenY = sy;
         }
     }
 }

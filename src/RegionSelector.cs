@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
@@ -13,17 +12,34 @@ namespace TouchpadTablet
         private Rectangle _rect;
         private bool _dragging;
         private bool _hasRect;
+        private float _s = 1f;
 
         public Rectangle Selected;
         public bool Confirmed;
         public Rectangle CurrentRect { get { return _rect; } }
 
+        private Rectangle ActiveMonitorClientBounds()
+        {
+            Point center;
+            if (_hasRect && _rect.Width > 0 && _rect.Height > 0)
+                center = new Point(Bounds.X + _rect.X + _rect.Width / 2, Bounds.Y + _rect.Y + _rect.Height / 2);
+            else
+                center = Cursor.Position;
+
+            Screen scr = Screen.FromPoint(center);
+            Rectangle sb = scr.Bounds;
+            return new Rectangle(sb.X - Bounds.X, sb.Y - Bounds.Y, sb.Width, sb.Height);
+        }
+
         private Rectangle ConfirmButton
         {
             get
             {
-                int w = 240, h = 46;
-                return new Rectangle((Width - w) / 2, Height - h - 70, w, h);
+                Rectangle mon = ActiveMonitorClientBounds();
+                int w = (int)Math.Round(250 * _s);
+                int h = (int)Math.Round(46 * _s);
+                int margin = (int)Math.Round(70 * _s);
+                return new Rectangle(mon.X + (mon.Width - w) / 2, mon.Bottom - h - margin, w, h);
             }
         }
 
@@ -37,7 +53,7 @@ namespace TouchpadTablet
             TopMost = true;
             ShowInTaskbar = false;
             BackColor = Color.Black;
-            Opacity = 0.42;
+            Opacity = 0.45;
             DoubleBuffered = true;
             Cursor = Cursors.Cross;
             KeyPreview = true;
@@ -50,6 +66,12 @@ namespace TouchpadTablet
                 _rect = Rectangle.Intersect(client, new Rectangle(0, 0, Bounds.Width, Bounds.Height));
                 _hasRect = _rect.Width >= 80 && _rect.Height >= 80;
             }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            using (Graphics g = CreateGraphics()) _s = g.DpiX / 96f;
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -113,18 +135,21 @@ namespace TouchpadTablet
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            Rectangle mon = ActiveMonitorClientBounds();
 
             if (_hasRect)
             {
-                using (SolidBrush b = new SolidBrush(Color.FromArgb(70, 90, 140, 230)))
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(75, 90, 145, 240)))
                     g.FillRectangle(b, _rect);
-                using (Pen p = new Pen(Color.FromArgb(255, 120, 170, 255), 2f))
+                using (Pen p = new Pen(Color.FromArgb(255, 120, 175, 255), 2f * _s))
                     g.DrawRectangle(p, _rect);
 
                 // corner marks
-                using (Pen p = new Pen(Color.White, 3f))
+                using (Pen p = new Pen(Color.White, 3f * _s))
                 {
-                    int c = 16;
+                    int c = (int)Math.Round(16 * _s);
                     Rectangle r = _rect;
                     g.DrawLine(p, r.Left, r.Top, r.Left + c, r.Top);
                     g.DrawLine(p, r.Left, r.Top, r.Left, r.Top + c);
@@ -136,39 +161,42 @@ namespace TouchpadTablet
                     g.DrawLine(p, r.Right, r.Bottom, r.Right, r.Bottom - c);
                 }
 
-                using (Font f = Theme.Font(10f, FontStyle.Bold))
+                using (Font f = Theme.Font(10f * _s, FontStyle.Bold))
                 {
                     string size = _rect.Width + " × " + _rect.Height;
                     SizeF m = g.MeasureString(size, f);
-                    float x = Math.Min(_rect.Right + 10, Width - m.Width - 12);
-                    float y = Math.Max(_rect.Top - m.Height - 8, 8);
-                    using (SolidBrush bg = new SolidBrush(Color.FromArgb(210, 20, 24, 32)))
-                        g.FillRectangle(bg, x - 8, y - 4, m.Width + 16, m.Height + 8);
+                    float pad = 10f * _s;
+                    float x = Math.Min(_rect.Right + pad, mon.Right - m.Width - pad * 1.4f);
+                    float y = Math.Max(_rect.Top - m.Height - pad, mon.Top + pad);
+                    using (SolidBrush bg = new SolidBrush(Color.FromArgb(220, 20, 24, 32)))
+                        g.FillRectangle(bg, x - 8 * _s, y - 4 * _s, m.Width + 16 * _s, m.Height + 8 * _s);
                     using (SolidBrush b = new SolidBrush(Color.White))
                         g.DrawString(size, f, b, x, y);
                 }
 
                 Rectangle btn = ConfirmButton;
-                Theme.FillRound(g, btn, 12f, Color.FromArgb(240, 78, 141, 255));
-                using (Font f = Theme.Font(10.5f, FontStyle.Bold))
+                Theme.FillRound(g, btn, 12f * _s, Color.FromArgb(245, 78, 141, 255));
+                using (Font f = Theme.Font(10.5f * _s, FontStyle.Bold))
                     Theme.TextCenter(g, "✓ 使用这块区域（回车）", f, Color.White, btn);
             }
 
-            using (Font f = Theme.Font(10f, FontStyle.Regular))
-            using (Font fb = Theme.Font(10.5f, FontStyle.Bold))
+            using (Font f = Theme.Font(10f * _s, FontStyle.Regular))
+            using (Font fb = Theme.Font(10.5f * _s, FontStyle.Bold))
             {
                 string tip = "拖拽框出画布区域";
-                string tip2 = "回车 / 双击 确认　·　Esc 取消";
+                string tip2 = "回车 / 双击 确认　·　右键 / Esc 取消";
                 SizeF a = g.MeasureString(tip, fb);
                 SizeF b2 = g.MeasureString(tip2, f);
-                float w = Math.Max(a.Width, b2.Width) + 48;
-                RectangleF box = new RectangleF((Width - w) / 2f, 24, w, a.Height + b2.Height + 28);
-                using (SolidBrush bg = new SolidBrush(Color.FromArgb(215, 16, 20, 28)))
-                    g.FillPath(bg, Theme.Round(box, 10f));
-                using (SolidBrush t = new SolidBrush(Color.FromArgb(240, 240, 245)))
-                    g.DrawString(tip, fb, t, box.Left + (w - a.Width) / 2f, box.Top + 8);
+                float w = Math.Max(a.Width, b2.Width) + 48 * _s;
+                float h = a.Height + b2.Height + 28 * _s;
+                RectangleF box = new RectangleF(mon.X + (mon.Width - w) / 2f, mon.Y + 24 * _s, w, h);
+                using (GraphicsPath path = Theme.Round(box, 10f * _s))
+                using (SolidBrush bg = new SolidBrush(Color.FromArgb(225, 16, 20, 28)))
+                    g.FillPath(bg, path);
+                using (SolidBrush t = new SolidBrush(Color.FromArgb(245, 245, 250)))
+                    g.DrawString(tip, fb, t, box.Left + (w - a.Width) / 2f, box.Top + 8 * _s);
                 using (SolidBrush t = new SolidBrush(Color.FromArgb(150, 190, 255)))
-                    g.DrawString(tip2, f, t, box.Left + (w - b2.Width) / 2f, box.Top + 12 + a.Height);
+                    g.DrawString(tip2, f, t, box.Left + (w - b2.Width) / 2f, box.Top + 12 * _s + a.Height);
             }
         }
     }

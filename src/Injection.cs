@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Drawing;
 using System.Runtime.InteropServices;
 
@@ -12,9 +11,12 @@ namespace TouchpadTablet
         public string Error = "";
 
         public abstract bool EnsureReady();
+        public abstract void Hover(int x, int y);
         public abstract void Down(int x, int y, int pressure);
         public abstract void Move(int x, int y, int pressure);
         public abstract void Up();
+        public virtual void Leave() { }
+        public virtual void RefreshBounds() { }
         public virtual void Dispose() { }
     }
 
@@ -23,7 +25,7 @@ namespace TouchpadTablet
     {
         private const uint PenId = 1;
         private IntPtr _device = IntPtr.Zero;
-        private bool _primed;
+        private bool _inRange;
 
         public IntPtr Device { get { return _device; } }
 
@@ -38,11 +40,12 @@ namespace TouchpadTablet
                 AppPaths.Log("CreateSyntheticPointerDevice failed: " + Error);
                 return false;
             }
+            Error = "";
             AppPaths.Log("synthetic pen device created");
             return true;
         }
 
-        private void Send(int x, int y, int pressure, uint flags)
+        private bool Send(int x, int y, int pressure, uint flags)
         {
             Native.POINTER_TYPE_INFO info = new Native.POINTER_TYPE_INFO();
             info.type = Native.PT_PEN;
@@ -65,22 +68,36 @@ namespace TouchpadTablet
             {
                 int code = Marshal.GetLastWin32Error();
                 Error = Native.FormatError(code);
+                return false;
             }
+            Error = "";
+            return true;
+        }
+
+        public override void Hover(int x, int y)
+        {
+            if (_device == IntPtr.Zero) return;
+            if (IsDown) Up();
+            LastX = x; LastY = y;
+            if (Send(x, y, 1, Native.POINTER_FLAG_INRANGE | Native.POINTER_FLAG_UPDATE))
+                _inRange = true;
         }
 
         public override void Down(int x, int y, int pressure)
         {
             if (_device == IntPtr.Zero) return;
-            if (!_primed)
+            if (!_inRange)
             {
                 // some apps ignore a pen that has never been "seen" in range
                 Send(x, y, 1, Native.POINTER_FLAG_INRANGE | Native.POINTER_FLAG_UPDATE);
-                _primed = true;
+                _inRange = true;
             }
-            IsDown = true;
             LastX = x; LastY = y;
-            Send(x, y, pressure, Native.POINTER_FLAG_INRANGE | Native.POINTER_FLAG_INCONTACT |
-                               Native.POINTER_FLAG_DOWN | Native.POINTER_FLAG_PRIMARY);
+            if (Send(x, y, pressure, Native.POINTER_FLAG_INRANGE | Native.POINTER_FLAG_INCONTACT |
+                                     Native.POINTER_FLAG_DOWN | Native.POINTER_FLAG_PRIMARY))
+            {
+                IsDown = true;
+            }
         }
 
         public override void Move(int x, int y, int pressure)
@@ -97,10 +114,22 @@ namespace TouchpadTablet
             Send(LastX, LastY, 1, Native.POINTER_FLAG_INRANGE | Native.POINTER_FLAG_UP);
         }
 
+        public override void Leave()
+        {
+            if (_device == IntPtr.Zero) return;
+            if (IsDown) Up();
+            if (_inRange)
+            {
+                Send(LastX, LastY, 1, Native.POINTER_FLAG_UPDATE);
+                _inRange = false;
+            }
+        }
+
         public override void Dispose()
         {
             if (_device != IntPtr.Zero)
             {
+                Leave();
                 Native.DestroySyntheticPointerDevice(_device);
                 _device = IntPtr.Zero;
             }
@@ -116,6 +145,11 @@ namespace TouchpadTablet
 
         public MouseOutput()
         {
+            RefreshBounds();
+        }
+
+        public override void RefreshBounds()
+        {
             _virtual = new Rectangle(
                 Native.GetSystemMetrics(Native.SM_XVIRTUALSCREEN),
                 Native.GetSystemMetrics(Native.SM_YVIRTUALSCREEN),
@@ -127,6 +161,7 @@ namespace TouchpadTablet
 
         private static uint Normalize(int value, int origin, int size)
         {
+            if (size <= 1) return 0;
             double t = (value - origin) / (double)(size - 1);
             if (t < 0) t = 0;
             if (t > 1) t = 1;
@@ -146,6 +181,13 @@ namespace TouchpadTablet
             Native.INPUT[] arr = new Native.INPUT[1];
             arr[0] = input;
             Native.SendInput(1, arr, Marshal.SizeOf(typeof(Native.INPUT)));
+        }
+
+        public override void Hover(int x, int y)
+        {
+            if (IsDown) Up();
+            LastX = x; LastY = y;
+            Send(0);
         }
 
         public override void Down(int x, int y, int pressure)

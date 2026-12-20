@@ -81,13 +81,33 @@ namespace TouchpadTablet
             public ushort DataIndexMin, DataIndexMax;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct HIDP_BUTTON_CAPS
+        {
+            public ushort UsagePage;
+            public byte ReportID;
+            public byte IsAlias;
+            public ushort BitField;
+            public ushort LinkCollection;
+            public ushort LinkUsage;
+            public ushort LinkUsagePage;
+            public byte IsRange, IsStringRange, IsDesignatorRange, IsAbsolute;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 10)] public uint[] Reserved;
+            public ushort UsageMin, UsageMax;
+            public ushort StringMin, StringMax;
+            public ushort DesignatorMin, DesignatorMax;
+            public ushort DataIndexMin, DataIndexMax;
+        }
+
         [DllImport("hid.dll")] public static extern bool HidD_GetPreparsedData(IntPtr h, out IntPtr ppd);
         [DllImport("hid.dll")] public static extern bool HidD_FreePreparsedData(IntPtr ppd);
         [DllImport("hid.dll", CharSet = CharSet.Unicode)] public static extern bool HidD_GetProductString(IntPtr h, StringBuilder s, int len);
         [DllImport("hid.dll", CharSet = CharSet.Unicode)] public static extern bool HidD_GetManufacturerString(IntPtr h, StringBuilder s, int len);
         [DllImport("hid.dll")] public static extern int HidP_GetCaps(IntPtr ppd, ref HIDP_CAPS caps);
+        [DllImport("hid.dll")] public static extern int HidP_GetButtonCaps(int reportType, [In, Out] HIDP_BUTTON_CAPS[] caps, ref ushort len, IntPtr ppd);
         [DllImport("hid.dll")] public static extern int HidP_GetValueCaps(int reportType, [In, Out] HIDP_VALUE_CAPS[] caps, ref ushort len, IntPtr ppd);
         [DllImport("hid.dll")] public static extern int HidP_GetUsageValue(int reportType, ushort usagePage, ushort linkCollection, ushort usage, out uint value, IntPtr ppd, byte[] report, uint reportLen);
+        [DllImport("hid.dll")] public static extern int HidP_GetScaledUsageValue(int reportType, ushort usagePage, ushort linkCollection, ushort usage, out int value, IntPtr ppd, byte[] report, uint reportLen);
         [DllImport("hid.dll")] public static extern int HidP_GetUsages(int reportType, ushort usagePage, ushort linkCollection, [In, Out] ushort[] list, ref uint len, IntPtr ppd, byte[] report, uint reportLen);
 
         // ---------------------------------------------------------------- kernel32
@@ -295,6 +315,12 @@ namespace TouchpadTablet
         public static extern bool UnregisterHotKey(IntPtr hwnd, int id);
         [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         public static extern bool PostMessageW(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int RegisterWindowMessageW(string lpString);
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool DestroyIcon(IntPtr hIcon);
+        [DllImport("user32.dll")]
+        public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         public static extern IntPtr FindWindowW(string className, string windowName);
@@ -306,6 +332,8 @@ namespace TouchpadTablet
         public static extern bool IsIconic(IntPtr hwnd);
         [DllImport("user32.dll")]
         public static extern short GetKeyState(int vk);
+        [DllImport("user32.dll")]
+        public static extern short GetAsyncKeyState(int vk);
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();

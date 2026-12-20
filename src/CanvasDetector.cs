@@ -10,18 +10,15 @@ namespace TouchpadTablet
     internal enum CanvasResult { Found, WholeWindow, CaptureFailed }
 
     /// <summary>
-    /// Guesses the canvas area inside a window: the largest rectangle painted in a
-    /// single flat colour.  Drawing apps always have one big uniform canvas
-    /// surrounded by panels, which is exactly what this looks for.
+    /// Guesses the canvas area inside a window: the largest uniform rectangular region
+    /// painted in a flat colour. Drawing apps always have one big uniform canvas
+    /// surrounded by tool panels, which is exactly what this looks for.
     /// </summary>
     internal static class CanvasDetector
     {
         private const int GridW = 160;
         private const int GridH = 100;
         private const int Tolerance = 18;
-
-        [DllImport("user32.dll")]
-        private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
 
         public static Rectangle Detect(Rectangle windowRect, IntPtr hwnd, out CanvasResult result)
         {
@@ -48,7 +45,7 @@ namespace TouchpadTablet
                     return windowRect;
                 }
 
-                small = new Bitmap(GridW, GridH);
+                small = new Bitmap(GridW, GridH, PixelFormat.Format32bppArgb);
                 using (Graphics g = Graphics.FromImage(small))
                 {
                     g.InterpolationMode = InterpolationMode.Bilinear;
@@ -78,14 +75,14 @@ namespace TouchpadTablet
             }
         }
 
-        private static Bitmap Capture(Rectangle rect, IntPtr hwnd)
+        private static Bitmap Capture(Rectangle clientRect, IntPtr hwnd)
         {
-            int w = Math.Min(rect.Width, 2560);
-            int h = Math.Min(rect.Height, 1600);
-            Bitmap bmp = new Bitmap(w, h);
+            int w = Math.Max(1, Math.Min(clientRect.Width, 8192));
+            int h = Math.Max(1, Math.Min(clientRect.Height, 8192));
+            Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
             using (Graphics g = Graphics.FromImage(bmp))
             {
-                try { g.CopyFromScreen(rect.Left, rect.Top, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy); }
+                try { g.CopyFromScreen(clientRect.Left, clientRect.Top, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy); }
                 catch { }
             }
 
@@ -93,11 +90,37 @@ namespace TouchpadTablet
             {
                 try
                 {
-                    using (Graphics g = Graphics.FromImage(bmp))
+                    Native.RECT wr;
+                    if (Native.GetWindowRect(hwnd, out wr))
                     {
-                        IntPtr hdc = g.GetHdc();
-                        try { PrintWindow(hwnd, hdc, 2 /* PW_RENDERFULLCONTENT */); }
-                        finally { g.ReleaseHdc(hdc); }
+                        int ww = Math.Max(1, wr.Right - wr.Left);
+                        int wh = Math.Max(1, wr.Bottom - wr.Top);
+                        using (Bitmap fullWin = new Bitmap(ww, wh, PixelFormat.Format32bppArgb))
+                        {
+                            using (Graphics g = Graphics.FromImage(fullWin))
+                            {
+                                IntPtr hdc = g.GetHdc();
+                                try { Native.PrintWindow(hwnd, hdc, 2 /* PW_RENDERFULLCONTENT */); }
+                                finally { g.ReleaseHdc(hdc); }
+                            }
+                            int ox = clientRect.Left - wr.Left;
+                            int oy = clientRect.Top - wr.Top;
+                            Rectangle src = Rectangle.Intersect(new Rectangle(ox, oy, w, h), new Rectangle(0, 0, ww, wh));
+                            if (src.Width > 0 && src.Height > 0)
+                            {
+                                using (Graphics g = Graphics.FromImage(bmp))
+                                    g.DrawImage(fullWin, new Rectangle(0, 0, w, h), src, GraphicsUnit.Pixel);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        using (Graphics g = Graphics.FromImage(bmp))
+                        {
+                            IntPtr hdc = g.GetHdc();
+                            try { Native.PrintWindow(hwnd, hdc, 2 /* PW_RENDERFULLCONTENT */); }
+                            finally { g.ReleaseHdc(hdc); }
+                        }
                     }
                     AppPaths.Log("canvas: used PrintWindow fallback");
                 }
@@ -109,8 +132,10 @@ namespace TouchpadTablet
         private static bool IsBlank(Bitmap bmp)
         {
             int minR = 255, minG = 255, minB = 255, maxR = 0, maxG = 0, maxB = 0;
-            for (int y = 0; y < bmp.Height; y += 17)
-                for (int x = 0; x < bmp.Width; x += 17)
+            int stepX = Math.Max(1, bmp.Width / 40);
+            int stepY = Math.Max(1, bmp.Height / 40);
+            for (int y = 0; y < bmp.Height; y += stepY)
+                for (int x = 0; x < bmp.Width; x += stepX)
                 {
                     Color c = bmp.GetPixel(x, y);
                     if (c.R < minR) minR = c.R; if (c.R > maxR) maxR = c.R;
@@ -140,15 +165,38 @@ namespace TouchpadTablet
 
         public static Rectangle AnalyseForTest(Bitmap small, Rectangle windowRect) { return Analyse(small, windowRect); }
 
+        private static Color[] ReadGridPixels(Bitmap small)
+        {
+            Color[] raw = new Color[GridW * GridH];
+            BitmapData data = small.LockBits(new Rectangle(0, 0, GridW, GridH), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                int stride = data.Stride;
+                byte[] buf = new byte[stride * GridH];
+                Marshal.Copy(data.Scan0, buf, 0, buf.Length);
+                for (int y = 0; y < GridH; y++)
+                {
+                    int row = y * stride;
+                    int dstRow = y * GridW;
+                    for (int x = 0; x < GridW; x++)
+                    {
+                        int off = row + x * 4;
+                        raw[dstRow + x] = Color.FromArgb(buf[off + 2], buf[off + 1], buf[off]);
+                    }
+                }
+            }
+            finally
+            {
+                small.UnlockBits(data);
+            }
+            return raw;
+        }
+
         private static Rectangle Analyse(Bitmap small, Rectangle windowRect)
         {
-            // median filter: erases thin brush strokes / grid lines so a canvas that
+            // 3x3 median filter: erases thin brush strokes / grid lines so a canvas that
             // already has some drawing on it still reads as one flat colour
-            Color[] raw = new Color[GridW * GridH];
-            for (int y = 0; y < GridH; y++)
-                for (int x = 0; x < GridW; x++)
-                    raw[y * GridW + x] = small.GetPixel(x, y);
-
+            Color[] raw = ReadGridPixels(small);
             Color[] pixels = new Color[GridW * GridH];
             int[] rs = new int[9], gs = new int[9], bs = new int[9];
             for (int y = 0; y < GridH; y++)
@@ -168,43 +216,53 @@ namespace TouchpadTablet
                 }
 
             int[] bins = new int[4096];
+            long[] sumR = new long[4096], sumG = new long[4096], sumB = new long[4096];
             for (int i = 0; i < pixels.Length; i++)
             {
                 Color c = pixels[i];
-                bins[((c.R >> 4) << 8) | ((c.G >> 4) << 4) | (c.B >> 4)]++;
+                int bin = ((c.R >> 4) << 8) | ((c.G >> 4) << 4) | (c.B >> 4);
+                bins[bin]++;
+                sumR[bin] += c.R;
+                sumG[bin] += c.G;
+                sumB[bin] += c.B;
             }
-
-
 
             // try the most common colours: the canvas may be white while the
             // dominant colour is a large dark panel around it
+            int minBinPixels = GridW * GridH / 20;
             List<int> top = new List<int>();
             for (int i = 0; i < bins.Length; i++)
             {
-                if (bins[i] < GridW * GridH / 20) continue;
+                if (bins[i] < minBinPixels) continue;
                 top.Add(i);
             }
             top.Sort(delegate(int a, int b) { return bins[b].CompareTo(bins[a]); });
 
             Rectangle best = windowRect;
-            int bestArea = 0;
-            int[] candidates = top.GetRange(0, Math.Min(5, top.Count)).ToArray();
+            double bestScore = 0;
+            int minBlobPixels = GridW * GridH / 16;
+            int[] candidates = top.GetRange(0, Math.Min(6, top.Count)).ToArray();
+
             foreach (int bin in candidates)
             {
-                if (bins[bin] < GridW * GridH / 10) continue;
-                Color key = Color.FromArgb(((bin >> 8) & 0xF) * 17, ((bin >> 4) & 0xF) * 17, (bin & 0xF) * 17);
+                int count = bins[bin];
+                if (count < minBlobPixels) continue;
+                int kr = (int)(sumR[bin] / count);
+                int kg = (int)(sumG[bin] / count);
+                int kb = (int)(sumB[bin] / count);
+
                 bool[] mask = new bool[GridW * GridH];
                 for (int i = 0; i < mask.Length; i++)
                 {
                     Color c = pixels[i];
-                    mask[i] = Math.Abs(c.R - key.R) <= Tolerance &&
-                              Math.Abs(c.G - key.G) <= Tolerance &&
-                              Math.Abs(c.B - key.B) <= Tolerance;
+                    mask[i] = Math.Abs(c.R - kr) <= Tolerance &&
+                              Math.Abs(c.G - kg) <= Tolerance &&
+                              Math.Abs(c.B - kb) <= Tolerance;
                 }
 
                 int x0, y0, x1, y1, blob;
                 if (!LargestBlob(mask, GridW, GridH, out x0, out y0, out x1, out y1, out blob)) continue;
-                if (blob < GridW * GridH / 12) continue;
+                if (blob < minBlobPixels) continue;
 
                 Rectangle found = new Rectangle(
                     windowRect.Left + (int)Math.Floor(x0 * (double)windowRect.Width / GridW),
@@ -215,20 +273,24 @@ namespace TouchpadTablet
                 found = Rectangle.Intersect(found, windowRect);
                 if (found.Width < 200 || found.Height < 200) continue;
 
-                // a real canvas sits inside the window; side panels and toolbars
-                // run all the way to an edge, so penalise boxes that touch one
-                bool touchesEdge = x0 <= 1 || y0 <= 1 || x1 >= GridW - 2 || y1 >= GridH - 2;
-                int score = (int)(blob * (touchesEdge ? 0.4 : 1.0));
+                // A real canvas is a solid rectangle sitting inside the window;
+                // surrounding UI frames touch edges and have low rectangular fill ratio.
+                int boxCells = Math.Max(1, (x1 - x0 + 1) * (y1 - y0 + 1));
+                double fillRatio = blob / (double)boxCells;
+                if (fillRatio < 0.45) continue;
 
-                if (score <= bestArea) continue;
-                bestArea = score;
+                bool touchesEdge = x0 <= 1 || y0 <= 1 || x1 >= GridW - 2 || y1 >= GridH - 2;
+                double score = blob * fillRatio * fillRatio * (touchesEdge ? 0.35 : 1.0);
+
+                if (score <= bestScore) continue;
+                bestScore = score;
                 best = found;
             }
             return best;
         }
 
         /// <summary>
-        /// Biggest 4-connected blob of the mask, returned as its bounding box.
+        /// Biggest 4-connected blob of true pixels in the mask, returned as its bounding box.
         /// The canvas usually has brush strokes on it, so a largest-rectangle
         /// search shrinks to a corner; the blob's box still spans the whole canvas.
         /// </summary>
@@ -241,7 +303,7 @@ namespace TouchpadTablet
 
             for (int start = 0; start < mask.Length; start++)
             {
-                if (mask[start] || seen[start]) continue;
+                if (!mask[start] || seen[start]) continue;
                 int top = 0;
                 stack[top++] = start;
                 seen[start] = true;
@@ -259,10 +321,10 @@ namespace TouchpadTablet
                     if (y < minY) minY = y;
                     if (y > maxY) maxY = y;
 
-                    if (x > 0 && !mask[idx - 1] && !seen[idx - 1]) { seen[idx - 1] = true; stack[top++] = idx - 1; }
-                    if (x < w - 1 && !mask[idx + 1] && !seen[idx + 1]) { seen[idx + 1] = true; stack[top++] = idx + 1; }
-                    if (y > 0 && !mask[idx - w] && !seen[idx - w]) { seen[idx - w] = true; stack[top++] = idx - w; }
-                    if (y < h - 1 && !mask[idx + w] && !seen[idx + w]) { seen[idx + w] = true; stack[top++] = idx + w; }
+                    if (x > 0 && mask[idx - 1] && !seen[idx - 1]) { seen[idx - 1] = true; stack[top++] = idx - 1; }
+                    if (x < w - 1 && mask[idx + 1] && !seen[idx + 1]) { seen[idx + 1] = true; stack[top++] = idx + 1; }
+                    if (y > 0 && mask[idx - w] && !seen[idx - w]) { seen[idx - w] = true; stack[top++] = idx - w; }
+                    if (y < h - 1 && mask[idx + w] && !seen[idx + w]) { seen[idx + w] = true; stack[top++] = idx + w; }
                 }
 
                 if (size > bestSize)
@@ -273,7 +335,5 @@ namespace TouchpadTablet
             }
             return bestSize > 0;
         }
-
-
     }
 }

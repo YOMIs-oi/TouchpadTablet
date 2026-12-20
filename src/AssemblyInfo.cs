@@ -6,5 +6,5 @@ using System.Reflection;
 [assembly: AssemblyCompany("LinJC")]
 [assembly: AssemblyCopyright("Made by LinJC with DeepSeek HARNESS")]
 [assembly: AssemblyTrademark("Made by LinJC with DeepSeek HARNESS")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]

@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace TouchpadTablet
 {
@@ -16,14 +17,18 @@ namespace TouchpadTablet
         public bool PenUnavailable;
 
         private readonly CoordinateMapper _mapper = new CoordinateMapper();
-        private readonly OneEuroFilter _filterX = new OneEuroFilter(1.2, 0.012, 1.0);
-        private readonly OneEuroFilter _filterY = new OneEuroFilter(1.2, 0.012, 1.0);
+        private readonly OneEuroFilter _filterX = new OneEuroFilter(2.0, 0.012, 1.0);
+        private readonly OneEuroFilter _filterY = new OneEuroFilter(2.0, 0.012, 1.0);
         private PointerOutput _output;
         private bool _enabled;
         private bool _pointerDown;
+        private bool _pointerHovering;
+        private bool _wasMultiTouch;
         private bool _suppressUntilLift;
         private DateTime _suppressDeadline = DateTime.MinValue;
         private long _lastFrameTicks;
+        private double _lastFx, _lastFy;
+        private bool _hasLastFilter;
         private double _pressure = 600;
         private double _speed;
         private int _framesThisSecond;
@@ -35,25 +40,26 @@ namespace TouchpadTablet
         private int _strokeContactId = -1;
         private DateTime _watchdogStamp = DateTime.MinValue;
         private DateTime _targetCheckStamp = DateTime.MinValue;
-        private int _strokeLogCount;
-        private int _lastDownCount;
         private bool _rescanned;
         private DateTime _enabledAt = DateTime.MinValue;
         private bool _started;
         private int _framesSinceEnable;
-        private int _noContactFrames;
-        private DateTime _hbStamp = DateTime.MinValue;
         private bool _disposed;
+        private bool _displayHooked;
+        private bool _hotkeyCaptureActive;
 
         public int ReportsPerSecond;
         public bool HasContact;
         public int ContactCount;
         public int LastContactId = -1;
         public int LastScreenX, LastScreenY;
+        public int LastRawX, LastRawY;
+        public bool RawButtonDown;
 
         /// <summary>True once at least one touchpad report arrived since drawing was turned on.</summary>
         public bool ReceivedAnyFrame { get { return _framesSinceEnable > 0; } }
         public double SecondsSinceEnable { get { return (DateTime.Now - _enabledAt).TotalSeconds; } }
+        public bool HardwarePressureAvailable { get { return Device != null && (Device.HasPressure || Device.HasContactSize); } }
 
         public event Action StateChanged;
         public event Action<string> Message;
@@ -66,8 +72,22 @@ namespace TouchpadTablet
         public AppController()
         {
             Settings.Load();
+            ApplySmoothing();
             Guard.Install();
+            try
+            {
+                SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+                _displayHooked = true;
+            }
+            catch { }
             Rescan();
+        }
+
+        private void OnDisplaySettingsChanged(object sender, EventArgs e)
+        {
+            AppPaths.Log("display settings changed -> refreshing target bounds");
+            ApplyTarget();
+            RaiseState();
         }
 
         /// <summary>Starts listening. Called after the message loop is running - creating
@@ -112,8 +132,16 @@ namespace TouchpadTablet
             }
 
             DeviceName = Device.Name;
-            _mapper.SrcMaxX = Device.MaxX;
-            _mapper.SrcMaxY = Device.MaxY;
+            _mapper.SrcMaxX = Device.SpanX;
+            _mapper.SrcMaxY = Device.SpanY;
+            _mapper.PhysicalAspect = Device.PhysicalAspect;
+
+            // If saved PressureMode was hardware pressure but new machine lacks it, fall back safely
+            if (Settings.PressureMode == 2 && !HardwarePressureAvailable)
+                Settings.PressureMode = 0;
+
+            AppPaths.Log("touchpad found: " + Device.Name + " range=" + Device.SpanX + "x" + Device.SpanY +
+                         " caps=[" + Device.CapabilitySummary() + "]");
             ApplyTarget();
             EnsureListener();
             RaiseState();
@@ -125,12 +153,24 @@ namespace TouchpadTablet
             _mapper.KeepAspect = Settings.KeepAspect;
             _mapper.Margin = Settings.Margin;
             _mapper.Recalculate();
+            if (_output != null) _output.RefreshBounds();
             _filterX.Reset();
             _filterY.Reset();
+            _hasLastFilter = false;
             ResetRelativeToCursor();
         }
 
         public Rectangle CurrentTarget { get { return _mapper.Target; } }
+
+        public string TargetSummary()
+        {
+            Rectangle r = _mapper.Target;
+            if (Settings.TargetMode == 0)
+                return "显示器 " + (Settings.MonitorIndex + 1) + " · " + r.Width + "×" + r.Height;
+            if (Settings.TargetMode == 1)
+                return "窗口 · " + r.Width + "×" + r.Height;
+            return "自定义 · " + r.Width + "×" + r.Height;
+        }
 
         public static Rectangle VirtualScreen()
         {
@@ -248,14 +288,14 @@ namespace TouchpadTablet
 
         public void ApplySmoothing()
         {
-            // smoothing 0 -> cutoff 8 Hz (crisp), 1 -> 0.5 Hz (very smooth)
-            double cutoff = 8.0 - Settings.Smoothing * 7.5;
-            _filterX.Reset();
-            _filterY.Reset();
-            _smoothingCutoff = cutoff;
+            double s = Math.Max(0.0, Math.Min(1.0, Settings.Smoothing));
+            // smoothing 0 -> bypassed (raw); 0.01..1.0 -> exponential cutoff 12 Hz down to 0.5 Hz
+            double cutoff = 0.5 * Math.Pow(24.0, 1.0 - s);
+            double beta = 0.002 + (1.0 - s) * 0.025;
+            _filterX.Configure(cutoff, beta, 1.0);
+            _filterY.Configure(cutoff, beta, 1.0);
+            _hasLastFilter = false;
         }
-
-        private double _smoothingCutoff = 2.0;
 
         public void SetEnabled(bool value)
         {
@@ -269,10 +309,11 @@ namespace TouchpadTablet
                     Notify("未找到触控板，无法开启");
                     return;
                 }
+                if (!Guard.Installed) Guard.Install();
                 ApplyTarget();
                 ApplySmoothing();
 
-                    if (_output == null) _output = CreateOutput();
+                if (_output == null) _output = CreateOutput();
                 if (_output != null && !_output.EnsureReady())
                 {
                     if (Settings.Mode == 0)
@@ -290,14 +331,17 @@ namespace TouchpadTablet
                         LastError = _output.Error;
                     }
                 }
-                    Guard.Suppress = false;
+                Guard.Suppress = false;
                 _pointerDown = false;
+                _pointerHovering = false;
+                _wasMultiTouch = false;
                 ResetRelativeToCursor();
             }
             else
             {
-                ReleasePointer();
+                ReleasePointer(true);
                 Guard.Suppress = false;
+                _suppressUntilLift = false;
             }
             _enabled = value;
             Suspended = false;
@@ -316,11 +360,23 @@ namespace TouchpadTablet
         public void ToggleSuspended()
         {
             if (!_enabled) return;
-            Suspended = !Suspended;
+            SetSuspended(!Suspended);
+        }
+
+        public void SetSuspended(bool value)
+        {
+            if (!_enabled || Suspended == value) return;
+            Suspended = value;
             if (Suspended)
             {
-                ReleasePointer();
+                ReleasePointer(true);
                 Guard.Suppress = false;
+                _suppressUntilLift = false;
+            }
+            else
+            {
+                // Pick up from wherever the user moved the system cursor while paused
+                ResetRelativeToCursor();
             }
             RaiseState();
         }
@@ -346,7 +402,7 @@ namespace TouchpadTablet
         private void OnFrame(TouchFrame frame)
         {
             _framesThisSecond++;
-            _framesSinceEnable++;
+            if (_enabled) _framesSinceEnable++;
             DateTime now = DateTime.Now;
             double gapMs = _lastFrameAt == DateTime.MinValue ? 0 : (now - _lastFrameAt).TotalMilliseconds;
             _lastFrameAt = now;
@@ -356,48 +412,54 @@ namespace TouchpadTablet
             _lastFrameTicks = ticks;
             if (dt <= 0 || dt > 0.2) dt = 0.004;
 
-            if (!_enabled || Suspended)
-            {
-                ReleasePointer();
-                if (Suspended) Guard.Suppress = false;
-                return;
-            }
-
-            ContactCount = frame.Count;
+            bool rejectPalm = Settings.PalmRejection && Device != null && Device.HasConfidence;
             int downCount = 0;
             TouchContact contact = new TouchContact();
             bool found = false;
 
             for (int i = 0; i < frame.Contacts.Length; i++)
             {
-                if (frame.Contacts[i].State == ContactState.None) break;
-                if (frame.Contacts[i].State == ContactState.Down) downCount++;
+                TouchContact c = frame.Contacts[i];
+                if (c.State == ContactState.None) break;
+                if (rejectPalm && !c.Confident) continue;
+                if (c.State == ContactState.Down)
+                {
+                    downCount++;
+                    if (!found) { contact = c; found = true; }
+                }
             }
-            ContactCount = Math.Max(ContactCount, downCount);
-            HasContact = downCount > 0;
-            _lastDownCount = downCount;
 
-            // two fingers: get out of the way and let the touchpad scroll normally
-            if (downCount >= 2)
+            ContactCount = Math.Max(downCount, rejectPalm ? downCount : frame.Count);
+            HasContact = downCount > 0;
+            RawButtonDown = frame.ButtonDown;
+            if (found)
             {
-                ReleasePointer();
-                Guard.Suppress = false;
+                LastRawX = contact.X;
+                LastRawY = contact.Y;
+                LastContactId = contact.Id;
+            }
+
+            if (!_enabled || Suspended)
+            {
+                if (_pointerDown || _pointerHovering) ReleasePointer(true);
+                if (Suspended || !_enabled) Guard.Suppress = false;
                 return;
             }
 
-            for (int i = 0; i < frame.Contacts.Length; i++)
+            // two or more fingers: get out of the way and let the touchpad scroll / zoom normally
+            if (downCount >= 2 || (!rejectPalm && frame.RawDownCount >= 2))
             {
-                if (frame.Contacts[i].State == ContactState.None) continue;
-                contact = frame.Contacts[i];
-                found = true;
-                break;
+                _wasMultiTouch = true;
+                ReleasePointer(false);
+                Guard.Suppress = false;
+                _suppressUntilLift = false;
+                return;
             }
 
             if (!found || downCount == 0)
             {
-                _noContactFrames++;
-                ReleasePointer();
-                if (DateTime.Now > _suppressDeadline)
+                ReleasePointer(false);
+                if (now > _suppressDeadline)
                 {
                     Guard.Suppress = false;
                     _suppressUntilLift = false;
@@ -405,40 +467,46 @@ namespace TouchpadTablet
                 return;
             }
 
+            // Returning from a 2-finger gesture: re-anchor relative cursor to system cursor
+            if (_wasMultiTouch)
+            {
+                _wasMultiTouch = false;
+                ResetRelativeToCursor();
+            }
+
+            bool wantDraw = !Settings.HoverMode || frame.ButtonDown;
+
             // The panel stops sending reports while a finger is held still, so a
-            // genuine lift can be missed.  A different contact id, a long silence,
+            // genuine lift can be missed. A different contact id, a long silence,
             // or a teleport across the screen all mean "new stroke" - otherwise the
             // pen would draw a long line from the old position to the new one.
-            bool newStroke = contact.Id != _strokeContactId || gapMs > 700;
-            if (!newStroke && gapMs > 12 && _pointerDown && Settings.MappingMode == 0)
+            bool newContact = contact.Id != _strokeContactId || gapMs > 700;
+            if (!newContact && gapMs > 12 && _pointerDown && Settings.MappingMode == 0)
             {
                 double mx, my;
                 _mapper.Map(contact.X, contact.Y, out mx, out my);
-                double ddx = mx - LastScreenX;
-                double ddy = my - LastScreenY;
+                double ddx = mx - _lastFx;
+                double ddy = my - _lastFy;
                 double dist = Math.Sqrt(ddx * ddx + ddy * ddy);
                 double limit = Math.Max(140.0, _mapper.Target.Width * 0.12);
-                if (dist > limit) newStroke = true;
+                if (dist > limit) newContact = true;
             }
-            if (_pointerDown && newStroke)
+
+            if (newContact)
             {
-                ReleasePointer();
-            }
-            if (!_pointerDown)
-            {
+                if (_pointerDown) ReleasePointer(false);
+                _relativeAnchored = false;
                 _strokeContactId = contact.Id;
-                if (_strokeLogCount < 12)
-                {
-                    _strokeLogCount++;
-                    AppPaths.Log("stroke start id=" + contact.Id + " gap=" + (int)gapMs + "ms");
-                }
+                _filterX.Reset();
+                _filterY.Reset();
+                _hasLastFilter = false;
+                _speed = 0;
             }
-            LastContactId = contact.Id;
 
             double sx, sy;
             if (Settings.MappingMode == 0)
             {
-                // absolute: the touchpad surface is the screen
+                // absolute: the touchpad surface is the screen / canvas
                 _mapper.Map(contact.X, contact.Y, out sx, out sy);
                 _relativeAnchored = false;
             }
@@ -452,8 +520,9 @@ namespace TouchpadTablet
                     _relLastY = contact.Y;
                     _relativeAnchored = true;
                 }
-                _relCursorX += (contact.X - _relLastX) * _mapper.ScaleX;
-                _relCursorY += (contact.Y - _relLastY) * _mapper.ScaleY;
+                double sens = Settings.RelativeSensitivity;
+                _relCursorX += (contact.X - _relLastX) * _mapper.ScaleX * sens;
+                _relCursorY += (contact.Y - _relLastY) * _mapper.ScaleY * sens;
                 _relLastX = contact.X;
                 _relLastY = contact.Y;
 
@@ -467,36 +536,39 @@ namespace TouchpadTablet
                 sy = _relCursorY;
             }
 
-            // A fresh stroke must start exactly under the finger.  Without this the
-            // low pass filter still holds the previous position and the pen would
-            // sweep from there to the new contact, drawing a long stray line.
-            if (!_pointerDown)
+            double fx, fy;
+            if (Settings.Smoothing <= 0.001)
             {
-                _filterX.Reset();
-                _filterY.Reset();
+                fx = sx;
+                fy = sy;
+            }
+            else
+            {
+                fx = _filterX.Filter(sx, dt);
+                fy = _filterY.Filter(sy, dt);
             }
 
-            double fx = _filterX.Filter(sx, dt);
-            double fy = _filterY.Filter(sy, dt);
-
-            int x = (int)Math.Round(fx);
-            int y = (int)Math.Round(fy);
-
-            double vx = (fx - LastScreenX) / dt;
-            double vy = (fy - LastScreenY) / dt;
-            if (_pointerDown)
+            if (_hasLastFilter)
             {
+                double vx = (fx - _lastFx) / dt;
+                double vy = (fy - _lastFy) / dt;
                 double instant = Math.Sqrt(vx * vx + vy * vy);
                 _speed = _speed * 0.7 + instant * 0.3;
             }
             else
             {
                 _speed = 0;
+                _hasLastFilter = true;
             }
+            _lastFx = fx;
+            _lastFy = fy;
 
+            int x = (int)Math.Round(fx);
+            int y = (int)Math.Round(fy);
             LastScreenX = x;
             LastScreenY = y;
-            int pressure = ComputePressure(_speed);
+
+            int pressure = ComputePressure(_speed, contact.Pressure);
 
             if (Settings.BlockNativeMouse)
             {
@@ -504,29 +576,56 @@ namespace TouchpadTablet
                 _suppressDeadline = now.AddMilliseconds(120);
                 _suppressUntilLift = true;
             }
+            else
+            {
+                Guard.Suppress = false;
+                _suppressUntilLift = false;
+            }
 
             if (_output == null) _output = CreateOutput();
             if (!_output.EnsureReady()) return;
+
+            if (!wantDraw)
+            {
+                if (_pointerDown)
+                {
+                    _output.Up();
+                    _pointerDown = false;
+                }
+                _output.Hover(x, y);
+                _pointerHovering = true;
+                return;
+            }
 
             if (!_pointerDown)
             {
                 _output.Down(x, y, pressure);
                 _pointerDown = _output.IsDown;
+                _pointerHovering = true;
             }
             else
             {
                 _output.Move(x, y, pressure);
             }
-            _pressure = pressure;
         }
 
-        private int ComputePressure(double speed)
+        private int ComputePressure(double speed, int hardwarePressure)
         {
             double p;
-            if (Settings.PressureMode == 0)
-                p = Settings.FixedPressure;
+            if (Settings.PressureMode == 2 && hardwarePressure > 0)
+            {
+                double gain = 0.5 + (Settings.FixedPressure / 1024.0);
+                p = hardwarePressure * gain;
+            }
+            else if (Settings.PressureMode == 1)
+            {
+                double scale = 0.4 + 0.85 * (Settings.FixedPressure / 1024.0);
+                p = 1024.0 * scale * (0.28 + 0.72 * Math.Exp(-speed / 1100.0));
+            }
             else
-                p = 1024.0 * (0.28 + 0.72 * Math.Exp(-speed / 1100.0));
+            {
+                p = Settings.FixedPressure;
+            }
 
             _pressure = _pressure * 0.65 + p * 0.35;
             int value = (int)Math.Round(_pressure);
@@ -537,13 +636,24 @@ namespace TouchpadTablet
 
         public void ReleasePointer()
         {
-            if (_output != null && _pointerDown)
+            ReleasePointer(false);
+        }
+
+        public void ReleasePointer(bool leaveRange)
+        {
+            if (_output != null)
             {
-                _output.Up();
+                if (_pointerDown) _output.Up();
+                if (leaveRange && _pointerHovering)
+                {
+                    _output.Leave();
+                    _pointerHovering = false;
+                }
             }
             _pointerDown = false;
             _relativeAnchored = false;
             _strokeContactId = -1;
+            _hasLastFilter = false;
         }
 
         /// <summary>Anchors the relative cursor to wherever the system cursor currently is.</summary>
@@ -571,8 +681,7 @@ namespace TouchpadTablet
             }
 
             // last-resort watchdog: the panel goes quiet while a finger rests on it,
-            // so only a long silence (device gone / driver restarted) may drop the
-            // stroke.  Dropping it on every short pause is what made the cursor jump.
+            // so only a long silence (device gone / driver restarted) may drop the stroke
             if (_enabled && _pointerDown && _lastFrameAt != DateTime.MinValue &&
                 (now - _lastFrameAt).TotalMilliseconds > 5000)
             {
@@ -581,9 +690,16 @@ namespace TouchpadTablet
                     _watchdogStamp = now;
                     AppPaths.Log("watchdog: no reports for 5s, releasing pointer");
                 }
-                ReleasePointer();
+                ReleasePointer(true);
                 Guard.Suppress = false;
                 _suppressUntilLift = false;
+            }
+
+            // cleanly exit pen hover range after 1.5s of idle time
+            if (_enabled && !_pointerDown && _pointerHovering && _lastFrameAt != DateTime.MinValue &&
+                (now - _lastFrameAt).TotalMilliseconds > 1500)
+            {
+                ReleasePointer(true);
             }
 
             if (_suppressUntilLift && !_pointerDown && now > _suppressDeadline)
@@ -592,28 +708,14 @@ namespace TouchpadTablet
                 _suppressUntilLift = false;
             }
 
-            // nothing has ever arrived: re-register (the window handle may have been
-            // recreated, which silently invalidates a raw input registration)
+            // nothing has ever arrived since enabling: re-register raw input once
             DateTime frameRef = _lastFrameAt > _enabledAt ? _lastFrameAt : _enabledAt;
-            if (_enabled && !_rescanned && (now - frameRef).TotalSeconds > 3)
+            if (_enabled && !_rescanned && _framesSinceEnable == 0 && (now - frameRef).TotalSeconds > 3)
             {
                 _rescanned = true;
                 AppPaths.Log("no frames for 3s -> re-register raw input, hwnd=" +
                              (Listener != null ? Listener.HostHandle.ToInt64().ToString("X") : "none"));
                 if (Listener != null) Listener.ReRegister();
-                _lastFrameAt = DateTime.Now;
-            }
-
-            if ((now - _hbStamp).TotalSeconds >= 2.0)
-            {
-                _hbStamp = now;
-                if (_enabled)
-                    AppPaths.Log("hb fps=" + ReportsPerSecond + " down=" + _lastDownCount + " ptr=" + _pointerDown +
-                                 " susp=" + Suspended + " mode=" + Settings.Mode + " map=" + Settings.MappingMode +
-                                 " target=" + _mapper.Target.Width + "x" + _mapper.Target.Height +
-                                 " hwnd=" + (Listener != null ? Listener.HostHandle.ToInt64().ToString("X") : "none") +
-                                 " noct=" + _noContactFrames);
-                _noContactFrames = 0;
             }
 
             // "follow the window" target: pick up moves / resizes between strokes
@@ -645,8 +747,13 @@ namespace TouchpadTablet
         {
             if (_disposed) return;
             _disposed = true;
+            if (_displayHooked)
+            {
+                try { SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; } catch { }
+                _displayHooked = false;
+            }
             UnregisterHotkeys();
-            ReleasePointer();
+            ReleasePointer(true);
             Guard.Suppress = false;
             Guard.Dispose();
             if (_output != null) { _output.Dispose(); _output = null; }
@@ -654,25 +761,10 @@ namespace TouchpadTablet
             if (Device != null) { Device.Release(); Device = null; }
         }
 
-        public string HotkeyText()
-        {
-            return FormatHotkey(Settings.HotkeyModifiers, Settings.HotkeyKey);
-        }
-
-        public string PauseHotkeyText()
-        {
-            return FormatHotkey(Settings.PauseHotkeyModifiers, Settings.PauseHotkeyKey);
-        }
-
-        public string MappingHotkeyText()
-        {
-            return FormatHotkey(Settings.MappingHotkeyModifiers, Settings.MappingHotkeyKey);
-        }
-
-        public string ModeHotkeyText()
-        {
-            return FormatHotkey(Settings.ModeHotkeyModifiers, Settings.ModeHotkeyKey);
-        }
+        public string HotkeyText() { return FormatHotkey(Settings.HotkeyModifiers, Settings.HotkeyKey); }
+        public string PauseHotkeyText() { return FormatHotkey(Settings.PauseHotkeyModifiers, Settings.PauseHotkeyKey); }
+        public string MappingHotkeyText() { return FormatHotkey(Settings.MappingHotkeyModifiers, Settings.MappingHotkeyKey); }
+        public string ModeHotkeyText() { return FormatHotkey(Settings.ModeHotkeyModifiers, Settings.ModeHotkeyKey); }
 
         // ---------------------------------------------------------------- global hotkeys
 
@@ -684,15 +776,64 @@ namespace TouchpadTablet
 
         public IntPtr HotkeyWindow = IntPtr.Zero;
         public readonly bool[] HotkeyOk = new bool[6];
+        private readonly bool[] _hotkeyRegistered = new bool[6];
+
+        public bool HasHotkeyConflict
+        {
+            get
+            {
+                for (int i = 1; i <= 4; i++) if (!HotkeyOk[i]) return true;
+                return false;
+            }
+        }
+
+        /// <summary>Temporarily unregisters hotkeys while a HotkeyBox is recording,
+        /// without clearing HotkeyOk conflict flags.</summary>
+        public void BeginHotkeyCapture()
+        {
+            if (_hotkeyCaptureActive) return;
+            _hotkeyCaptureActive = true;
+            UnregisterRegisteredOnly();
+        }
+
+        public void EndHotkeyCapture()
+        {
+            if (!_hotkeyCaptureActive) return;
+            _hotkeyCaptureActive = false;
+            ReloadHotkeys();
+        }
 
         public void ReloadHotkeys()
         {
-            UnregisterHotkeys();
+            _hotkeyCaptureActive = false;
+            UnregisterRegisteredOnly();
             if (HotkeyWindow == IntPtr.Zero) return;
-            HotkeyOk[HkToggle] = RegisterOne(HkToggle, Settings.HotkeyModifiers, Settings.HotkeyKey);
-            HotkeyOk[HkPause] = RegisterOne(HkPause, Settings.PauseHotkeyModifiers, Settings.PauseHotkeyKey);
-            HotkeyOk[HkMapping] = RegisterOne(HkMapping, Settings.MappingHotkeyModifiers, Settings.MappingHotkeyKey);
-            HotkeyOk[HkMode] = RegisterOne(HkMode, Settings.ModeHotkeyModifiers, Settings.ModeHotkeyKey);
+
+            int[] mods = new int[5];
+            int[] keys = new int[5];
+            mods[HkToggle] = Settings.HotkeyModifiers; keys[HkToggle] = Settings.HotkeyKey;
+            mods[HkPause] = Settings.PauseHotkeyModifiers; keys[HkPause] = Settings.PauseHotkeyKey;
+            mods[HkMapping] = Settings.MappingHotkeyModifiers; keys[HkMapping] = Settings.MappingHotkeyKey;
+            mods[HkMode] = Settings.ModeHotkeyModifiers; keys[HkMode] = Settings.ModeHotkeyKey;
+
+            for (int id = 1; id <= 4; id++)
+            {
+                bool dup = false;
+                for (int j = 1; j < id; j++)
+                {
+                    if (mods[j] == mods[id] && keys[j] == keys[id]) { dup = true; break; }
+                }
+                if (dup)
+                {
+                    HotkeyOk[id] = false;
+                    _hotkeyRegistered[id] = false;
+                    AppPaths.Log("RegisterHotKey(" + id + ") duplicate binding");
+                    continue;
+                }
+                bool ok = RegisterOne(id, mods[id], keys[id]);
+                HotkeyOk[id] = ok;
+                _hotkeyRegistered[id] = ok;
+            }
         }
 
         private bool RegisterOne(int id, int modifiers, int key)
@@ -702,16 +843,22 @@ namespace TouchpadTablet
             return ok;
         }
 
-        public void UnregisterHotkeys()
+        private void UnregisterRegisteredOnly()
         {
             for (int id = 1; id <= 4; id++)
             {
-                if (HotkeyOk[id])
+                if (_hotkeyRegistered[id])
                 {
                     Native.UnregisterHotKey(HotkeyWindow, HotkeyBase + id);
-                    HotkeyOk[id] = false;
+                    _hotkeyRegistered[id] = false;
                 }
             }
+        }
+
+        public void UnregisterHotkeys()
+        {
+            UnregisterRegisteredOnly();
+            for (int id = 1; id <= 4; id++) HotkeyOk[id] = false;
         }
 
         public void HandleHotkey(int id)
@@ -726,7 +873,7 @@ namespace TouchpadTablet
                     break;
                 case HkMapping:
                     Settings.MappingMode = 1 - Settings.MappingMode;
-                    ReleasePointer();
+                    ReleasePointer(false);
                     ApplyTarget();
                     Settings.Save();
                     RaiseState();
@@ -746,9 +893,31 @@ namespace TouchpadTablet
             if ((modifiers & 0x0004) != 0) text += "Shift + ";
             if ((modifiers & 0x0008) != 0) text += "Win + ";
             Keys k = (Keys)key;
-            if (k == Keys.Space) text += "空格";
-            else text += k.ToString();
+            text += FormatKeyName(k);
             return text;
+        }
+
+        private static string FormatKeyName(Keys k)
+        {
+            if (k >= Keys.D0 && k <= Keys.D9) return ((char)('0' + (k - Keys.D0))).ToString();
+            switch (k)
+            {
+                case Keys.Space: return "空格";
+                case Keys.Oemtilde: return "`";
+                case Keys.OemMinus: return "-";
+                case Keys.Oemplus: return "=";
+                case Keys.OemOpenBrackets: return "[";
+                case Keys.OemCloseBrackets: return "]";
+                case Keys.OemSemicolon: return ";";
+                case Keys.OemQuotes: return "'";
+                case Keys.Oemcomma: return ",";
+                case Keys.OemPeriod: return ".";
+                case Keys.OemQuestion: return "/";
+                case Keys.OemPipe: return "\\";
+                case Keys.Back: return "Backspace";
+                case Keys.Return: return "Enter";
+                default: return k.ToString();
+            }
         }
     }
 }

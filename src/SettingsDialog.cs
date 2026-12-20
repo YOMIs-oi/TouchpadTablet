@@ -8,14 +8,15 @@ namespace TouchpadTablet
 {
     internal class SettingsDialog : Form
     {
-        private const int W = 440, H = 684;
+        private const int W = 460, H = 666;
         private readonly AppController _controller;
         private float _s = 1f;
         private bool _syncing;
+        private bool _wasAutoSuspended;
 
         private Segmented _targets;
         private FlatButton _grab, _pick;
-        private CheckItem _aspect, _block, _startup, _tray;
+        private CheckItem _aspect, _block, _palm, _hover, _startup, _startEnabled, _tray;
         private Segmented _pressureMode;
         private FlatButton _reset, _done;
         private HotkeyBox _hkToggle, _hkPause, _hkMapping, _hkMode;
@@ -24,6 +25,7 @@ namespace TouchpadTablet
         private string _status = "";
         private Timer _countdown;
         private int _countLeft;
+        private int _closeHover;
 
         public SettingsDialog(AppController controller)
         {
@@ -35,9 +37,12 @@ namespace TouchpadTablet
             DoubleBuffered = true;
             AutoScaleMode = AutoScaleMode.None;
             ShowInTaskbar = false;
+            KeyPreview = true;
         }
 
         private int S(int v) { return (int)Math.Round(v * _s); }
+
+        private Rectangle CloseButton { get { return new Rectangle(S(W - 40), S(10), S(28), S(28)); } }
 
         protected override void OnHandleCreated(EventArgs e)
         {
@@ -48,6 +53,8 @@ namespace TouchpadTablet
             {
                 int pref = 2;
                 Native.DwmSetWindowAttribute(Handle, Native.DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, sizeof(int));
+                int dark = 1;
+                Native.DwmSetWindowAttribute(Handle, Native.DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
             }
             catch { }
 
@@ -71,48 +78,68 @@ namespace TouchpadTablet
                 else { st.TargetMode = 2; }
                 st.Save();
                 _controller.ApplyTarget();
+                _status = "";
                 Invalidate();
             };
-            _targets.Bounds = new Rectangle(S(24), S(92), S(392), S(38));
+            _targets.Bounds = new Rectangle(S(24), S(74), S(412), S(34));
             Controls.Add(_targets);
 
-            _grab = NewButton("自动识别画布", S(24), S(138), S(190), S(30));
+            _grab = NewButton("自动识别画布", S(24), S(114), S(200), S(28));
             _grab.Click += delegate { StartWindowCapture(); };
 
-            _pick = NewButton("手动框选", S(220), S(138), S(196), S(30));
+            _pick = NewButton("手动框选", S(232), S(114), S(204), S(28));
             _pick.Click += delegate { PickRegion(); };
 
-            _aspect = NewCheck("保持宽高比（否则线条会被拉歪）", st.KeepAspect, S(222));
-            _aspect.CheckedChanged += delegate { st.KeepAspect = _aspect.Checked; _controller.ApplyTarget(); };
-            _block = NewCheck("屏蔽触控板原生鼠标（推荐）", st.BlockNativeMouse, S(250));
-            _block.CheckedChanged += delegate { st.BlockNativeMouse = _block.Checked; };
+            _aspect = NewCheck("保持宽高比", st.KeepAspect, S(24), S(194), S(196));
+            _aspect.CheckedChanged += delegate { if (_syncing) return; st.KeepAspect = _aspect.Checked; _controller.ApplyTarget(); };
+
+            _block = NewCheck("屏蔽触控板原生鼠标", st.BlockNativeMouse, S(226), S(194), S(210));
+            _block.CheckedChanged += delegate { if (_syncing) return; st.BlockNativeMouse = _block.Checked; if (!st.BlockNativeMouse) _controller.Guard.Suppress = false; };
+
+            _palm = NewCheck("防误触（过滤手掌）", st.PalmRejection, S(24), S(222), S(196));
+            _palm.CheckedChanged += delegate { if (_syncing) return; st.PalmRejection = _palm.Checked; };
+
+            _hover = NewCheck("悬停定位（按压落笔）", st.HoverMode, S(226), S(222), S(210));
+            _hover.CheckedChanged += delegate { if (_syncing) return; st.HoverMode = _hover.Checked; _controller.ReleasePointer(true); };
 
             _pressureMode = new Segmented();
             _pressureMode.BackColor = Theme.Background;
-            _pressureMode.Items = new string[] { "固定压感", "跟随笔速" };
-            _pressureMode.SelectedIndex = st.PressureMode;
-            _pressureMode.SelectedChanged += delegate { st.PressureMode = _pressureMode.SelectedIndex; Invalidate(); };
-            _pressureMode.Bounds = new Rectangle(S(24), S(306), S(392), S(38));
+            if (_controller.HardwarePressureAvailable)
+                _pressureMode.Items = new string[] { "固定压感", "跟随笔速", "硬件压感" };
+            else
+                _pressureMode.Items = new string[] { "固定压感", "跟随笔速" };
+            _pressureMode.SelectedIndex = Math.Min(st.PressureMode, _pressureMode.Items.Length - 1);
+            _pressureMode.SelectedChanged += delegate
+            {
+                if (_syncing) return;
+                st.PressureMode = _pressureMode.SelectedIndex;
+                Invalidate();
+            };
+            _pressureMode.Bounds = new Rectangle(S(24), S(278), S(412), S(34));
             Controls.Add(_pressureMode);
 
-            _startup = NewCheck("开机自动启动", st.StartWithWindows, S(380));
-            _startup.CheckedChanged += delegate { st.StartWithWindows = _startup.Checked; Settings.ApplyStartup(_startup.Checked); };
-            _tray = NewCheck("关闭窗口时最小化到托盘", st.MinimizeToTray, S(408));
-            _tray.CheckedChanged += delegate { st.MinimizeToTray = _tray.Checked; };
+            _startup = NewCheck("开机自动启动", st.StartWithWindows, S(24), S(344), S(196));
+            _startup.CheckedChanged += delegate { if (_syncing) return; st.StartWithWindows = _startup.Checked; Settings.ApplyStartup(_startup.Checked); };
 
-            _hkToggle = NewHotkey(480, st.HotkeyModifiers, st.HotkeyKey, delegate(int m, int k)
+            _startEnabled = NewCheck("启动后自动开启数位板", st.StartEnabled, S(226), S(344), S(210));
+            _startEnabled.CheckedChanged += delegate { if (_syncing) return; st.StartEnabled = _startEnabled.Checked; };
+
+            _tray = NewCheck("关闭窗口时最小化到托盘", st.MinimizeToTray, S(24), S(372), S(412));
+            _tray.CheckedChanged += delegate { if (_syncing) return; st.MinimizeToTray = _tray.Checked; };
+
+            _hkToggle = NewHotkey(438, st.HotkeyModifiers, st.HotkeyKey, delegate(int m, int k)
             { st.HotkeyModifiers = m; st.HotkeyKey = k; });
-            _hkPause = NewHotkey(512, st.PauseHotkeyModifiers, st.PauseHotkeyKey, delegate(int m, int k)
+            _hkPause = NewHotkey(470, st.PauseHotkeyModifiers, st.PauseHotkeyKey, delegate(int m, int k)
             { st.PauseHotkeyModifiers = m; st.PauseHotkeyKey = k; });
-            _hkMapping = NewHotkey(544, st.MappingHotkeyModifiers, st.MappingHotkeyKey, delegate(int m, int k)
+            _hkMapping = NewHotkey(502, st.MappingHotkeyModifiers, st.MappingHotkeyKey, delegate(int m, int k)
             { st.MappingHotkeyModifiers = m; st.MappingHotkeyKey = k; });
-            _hkMode = NewHotkey(576, st.ModeHotkeyModifiers, st.ModeHotkeyKey, delegate(int m, int k)
+            _hkMode = NewHotkey(534, st.ModeHotkeyModifiers, st.ModeHotkeyKey, delegate(int m, int k)
             { st.ModeHotkeyModifiers = m; st.ModeHotkeyKey = k; });
 
-            _reset = NewButton("恢复默认", S(24), S(620), S(110), S(36));
+            _reset = NewButton("恢复默认", S(24), S(588), S(110), S(34));
             _reset.Click += delegate { RestoreDefaults(); };
 
-            _done = NewButton("完成", S(300), S(620), S(116), S(36));
+            _done = NewButton("完成", S(320), S(588), S(116), S(34));
             _done.Primary = true;
             _done.Click += delegate
             {
@@ -121,11 +148,22 @@ namespace TouchpadTablet
                 _controller.ApplySmoothing();
                 Close();
             };
+
+            RefreshHotkeyErrors();
+        }
+
+        private void RefreshHotkeyErrors()
+        {
+            if (_hkToggle == null) return;
+            _hkToggle.HasError = !_controller.HotkeyOk[AppController.HkToggle];
+            _hkPause.HasError = !_controller.HotkeyOk[AppController.HkPause];
+            _hkMapping.HasError = !_controller.HotkeyOk[AppController.HkMapping];
+            _hkMode.HasError = !_controller.HotkeyOk[AppController.HkMode];
         }
 
         private int TargetIndexOf(Settings st)
         {
-            if (st.TargetMode == 0) return Math.Min(st.MonitorIndex, _monitorList.Count - 1);
+            if (st.TargetMode == 0) return Math.Max(0, Math.Min(st.MonitorIndex, _monitorList.Count - 1));
             if (st.TargetMode == 1) return _monitorList.Count;
             return _monitorList.Count + 1;
         }
@@ -148,13 +186,13 @@ namespace TouchpadTablet
             return b;
         }
 
-        private CheckItem NewCheck(string text, bool value, int y)
+        private CheckItem NewCheck(string text, bool value, int x, int y, int w)
         {
             CheckItem c = new CheckItem();
             c.Text = text;
             c.Checked = value;
             c.BackColor = Theme.Background;
-            c.Bounds = new Rectangle(S(24), y, S(392), S(28));
+            c.Bounds = new Rectangle(x, y, w, S(26));
             Controls.Add(c);
             return c;
         }
@@ -165,12 +203,20 @@ namespace TouchpadTablet
             box.BackColor = Theme.Background;
             box.Modifiers = modifiers;
             box.Key = key;
-            box.Bounds = new Rectangle(S(150), S(y), S(266), S(28));
+            box.Bounds = new Rectangle(S(156), S(y), S(280), S(26));
+            box.CaptureStarted += delegate
+            {
+                _controller.BeginHotkeyCapture();
+            };
             box.Changed += delegate
             {
                 apply(box.Modifiers, box.Key);
                 _controller.Settings.Save();
-                _controller.ReloadHotkeys();
+            };
+            box.CaptureEnded += delegate
+            {
+                _controller.EndHotkeyCapture();
+                RefreshHotkeyErrors();
                 Invalidate();
             };
             Controls.Add(box);
@@ -179,9 +225,28 @@ namespace TouchpadTablet
 
         // ---------------------------------------------------------------- canvas target
 
+        private void SuspendIfNeeded()
+        {
+            if (_controller.Enabled && !_controller.Suspended)
+            {
+                _wasAutoSuspended = true;
+                _controller.SetSuspended(true);
+            }
+        }
+
+        private void ResumeIfAutoSuspended()
+        {
+            if (_wasAutoSuspended)
+            {
+                _wasAutoSuspended = false;
+                _controller.SetSuspended(false);
+            }
+        }
+
         private void StartWindowCapture()
         {
             if (_countdown != null) return;
+            SuspendIfNeeded();
             _countLeft = 3;
             _status = "3 秒后抓取前台窗口，请切到绘画软件…";
             Invalidate();
@@ -207,44 +272,67 @@ namespace TouchpadTablet
 
         private void DoCapture()
         {
-            string error;
-            if (!_controller.CaptureForegroundWindow(out error))
+            try
             {
-                _status = error;
+                string error;
+                if (!_controller.CaptureForegroundWindow(out error))
+                {
+                    _status = error;
+                    Activate();
+                    Invalidate();
+                    return;
+                }
+
+                Rectangle window = _controller.CurrentTarget;
+                IntPtr hwnd = new IntPtr(_controller.Settings.TargetWindow);
+                CanvasResult how;
+                Rectangle canvas = CanvasDetector.Detect(window, hwnd, out how);
+
+                if (how == CanvasResult.Found)
+                {
+                    _controller.SetCustomTarget(canvas);
+                    _status = "已自动识别画布 " + canvas.Width + " × " + canvas.Height;
+                }
+                else if (how == CanvasResult.CaptureFailed)
+                {
+                    _status = "截图失败（窗口有保护），先用整个窗口，可点「手动框选」";
+                }
+                else
+                {
+                    _status = "没找到纯色画布，先用整个窗口，可点「手动框选」";
+                }
+
+                SyncTargetIndex();
                 Activate();
                 Invalidate();
-                return;
             }
-
-            Rectangle window = _controller.CurrentTarget;
-            IntPtr hwnd = new IntPtr(_controller.Settings.TargetWindow);
-            CanvasResult how;
-            Rectangle canvas = CanvasDetector.Detect(window, hwnd, out how);
-
-            _controller.SetCustomTarget(canvas);
-            if (how == CanvasResult.Found)
-                _status = "已自动识别画布 " + canvas.Width + " × " + canvas.Height;
-            else if (how == CanvasResult.CaptureFailed)
-                _status = "截图失败（窗口有保护），请点「手动框选」";
-            else
-                _status = "没找到纯色画布，先用整个窗口，可点「手动框选」";
-
-            SyncTargetIndex();
-            Activate();
-            Invalidate();
+            finally
+            {
+                ResumeIfAutoSuspended();
+            }
         }
 
         private void PickRegion()
         {
-            using (RegionSelector selector = new RegionSelector())
-            {                selector.ShowDialog(this);
-                Rectangle picked = selector.Selected;
-                if (selector.Confirmed && picked.Width >= 80 && picked.Height >= 80)
+            SuspendIfNeeded();
+            try
+            {
+                Rectangle preset = _controller.Settings.TargetMode == 2 ? _controller.CurrentTarget : Rectangle.Empty;
+                using (RegionSelector selector = new RegionSelector(preset))
                 {
-                    _controller.SetCustomTarget(picked);
-                    _status = "已框选区域  " + picked.Width + " × " + picked.Height;
-                    SyncTargetIndex();
+                    selector.ShowDialog(this);
+                    Rectangle picked = selector.Selected;
+                    if (selector.Confirmed && picked.Width >= 80 && picked.Height >= 80)
+                    {
+                        _controller.SetCustomTarget(picked);
+                        _status = "已框选区域  " + picked.Width + " × " + picked.Height;
+                        SyncTargetIndex();
+                    }
                 }
+            }
+            finally
+            {
+                ResumeIfAutoSuspended();
             }
             Activate();
             Invalidate();
@@ -253,25 +341,60 @@ namespace TouchpadTablet
         private void RestoreDefaults()
         {
             Settings d = new Settings();
-            _controller.Settings.Smoothing = d.Smoothing;
-            _controller.Settings.Margin = d.Margin;
-            _controller.Settings.KeepAspect = d.KeepAspect;
-            _controller.Settings.BlockNativeMouse = d.BlockNativeMouse;
-            _controller.Settings.PressureMode = d.PressureMode;
-            _controller.Settings.FixedPressure = d.FixedPressure;
-            _controller.Settings.MonitorIndex = 0;
-            _controller.Settings.TargetMode = 0;
-            _controller.Settings.MinimizeToTray = d.MinimizeToTray;
-            _aspect.Checked = d.KeepAspect;
-            _block.Checked = d.BlockNativeMouse;
-            _tray.Checked = d.MinimizeToTray;
-            _pressureMode.SelectedIndex = d.PressureMode;
-            _hkToggle.Modifiers = d.HotkeyModifiers; _hkToggle.Key = d.HotkeyKey;
-            _hkPause.Modifiers = d.PauseHotkeyModifiers; _hkPause.Key = d.PauseHotkeyKey;
-            _hkMapping.Modifiers = d.MappingHotkeyModifiers; _hkMapping.Key = d.MappingHotkeyKey;
-            _hkMode.Modifiers = d.ModeHotkeyModifiers; _hkMode.Key = d.ModeHotkeyKey;
-            SyncTargetIndex();
+            Settings st = _controller.Settings;
+
+            st.Smoothing = d.Smoothing;
+            st.Margin = d.Margin;
+            st.RelativeSensitivity = d.RelativeSensitivity;
+            st.KeepAspect = d.KeepAspect;
+            st.BlockNativeMouse = d.BlockNativeMouse;
+            st.PalmRejection = d.PalmRejection;
+            st.HoverMode = d.HoverMode;
+            st.PressureMode = d.PressureMode;
+            st.FixedPressure = d.FixedPressure;
+            st.MonitorIndex = d.MonitorIndex;
+            st.MappingMode = d.MappingMode;
+            st.TargetMode = d.TargetMode;
+            st.TargetWindow = 0;
+            st.TargetX = 0; st.TargetY = 0; st.TargetW = 0; st.TargetH = 0;
+            st.StartWithWindows = d.StartWithWindows;
+            st.StartEnabled = d.StartEnabled;
+            st.MinimizeToTray = d.MinimizeToTray;
+            st.HotkeyModifiers = d.HotkeyModifiers;
+            st.HotkeyKey = d.HotkeyKey;
+            st.PauseHotkeyModifiers = d.PauseHotkeyModifiers;
+            st.PauseHotkeyKey = d.PauseHotkeyKey;
+            st.MappingHotkeyModifiers = d.MappingHotkeyModifiers;
+            st.MappingHotkeyKey = d.MappingHotkeyKey;
+            st.ModeHotkeyModifiers = d.ModeHotkeyModifiers;
+            st.ModeHotkeyKey = d.ModeHotkeyKey;
+
+            Settings.ApplyStartup(st.StartWithWindows);
+
+            _syncing = true;
+            try
+            {
+                _aspect.Checked = st.KeepAspect;
+                _block.Checked = st.BlockNativeMouse;
+                _palm.Checked = st.PalmRejection;
+                _hover.Checked = st.HoverMode;
+                _startup.Checked = st.StartWithWindows;
+                _startEnabled.Checked = st.StartEnabled;
+                _tray.Checked = st.MinimizeToTray;
+                _pressureMode.SelectedIndex = Math.Min(st.PressureMode, _pressureMode.Items.Length - 1);
+                _hkToggle.Modifiers = st.HotkeyModifiers; _hkToggle.Key = st.HotkeyKey;
+                _hkPause.Modifiers = st.PauseHotkeyModifiers; _hkPause.Key = st.PauseHotkeyKey;
+                _hkMapping.Modifiers = st.MappingHotkeyModifiers; _hkMapping.Key = st.MappingHotkeyKey;
+                _hkMode.Modifiers = st.ModeHotkeyModifiers; _hkMode.Key = st.ModeHotkeyKey;
+                _targets.SelectedIndex = TargetIndexOf(st);
+            }
+            finally
+            {
+                _syncing = false;
+            }
+
             _controller.ReloadHotkeys();
+            RefreshHotkeyErrors();
             _controller.ApplyTarget();
             _controller.ApplySmoothing();
             _controller.Settings.Save();
@@ -283,13 +406,29 @@ namespace TouchpadTablet
         {
             base.OnShown(e);
             ClientSize = new Size(S(W), S(H));
-            _controller.UnregisterHotkeys();
+            RefreshHotkeyErrors();
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            bool anyCapturing = (_hkToggle != null && _hkToggle.Capturing) ||
+                                (_hkPause != null && _hkPause.Capturing) ||
+                                (_hkMapping != null && _hkMapping.Capturing) ||
+                                (_hkMode != null && _hkMode.Capturing);
+            if (e.KeyCode == Keys.Escape && !anyCapturing)
+            {
+                _controller.Settings.Save();
+                Close();
+                return;
+            }
+            base.OnKeyDown(e);
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             if (_countdown != null) { _countdown.Stop(); _countdown.Dispose(); _countdown = null; }
-            _controller.ReloadHotkeys();
+            ResumeIfAutoSuspended();
+            _controller.EndHotkeyCapture();
             base.OnFormClosed(e);
         }
 
@@ -297,10 +436,40 @@ namespace TouchpadTablet
         {
             if (m.Msg == 0x0084)
             {
-                Point p = PointToClient(new Point(m.LParam.ToInt32() & 0xFFFF, (m.LParam.ToInt32() >> 16) & 0xFFFF));
-                if (p.Y < S(52)) { m.Result = (IntPtr)2; return; }
+                int lp = m.LParam.ToInt32();
+                Point p = PointToClient(new Point((short)(lp & 0xFFFF), (short)((lp >> 16) & 0xFFFF)));
+                if (p.Y < S(48))
+                {
+                    if (CloseButton.Contains(p)) { m.Result = (IntPtr)1; return; }
+                    m.Result = (IntPtr)2;
+                    return;
+                }
             }
             base.WndProc(ref m);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            int h = CloseButton.Contains(e.Location) ? 1 : 0;
+            if (h != _closeHover) { _closeHover = h; Invalidate(new Rectangle(S(W - 48), 0, S(48), S(48))); }
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            if (_closeHover != 0) { _closeHover = 0; Invalidate(new Rectangle(S(W - 48), 0, S(48), S(48))); }
+            base.OnMouseLeave(e);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && CloseButton.Contains(e.Location))
+            {
+                _controller.Settings.Save();
+                Close();
+                return;
+            }
+            base.OnMouseDown(e);
         }
 
         protected override void OnPaintBackground(PaintEventArgs e) { e.Graphics.Clear(Theme.Background); }
@@ -313,57 +482,71 @@ namespace TouchpadTablet
             g.ScaleTransform(_s, _s);
 
             using (Font f = Theme.Font(11f, FontStyle.Bold))
-                Theme.Label(g, "更多设置", f, Theme.Text, 24, 16);
+                Theme.Label(g, "更多设置", f, Theme.Text, 24, 14);
 
-            using (Font f = Theme.Font(8.6f, FontStyle.Regular))
+            // Top-right close glyph
+            RectangleF cr = new RectangleF(W - 40, 10, 28, 28);
+            if (_closeHover == 1)
+                Theme.FillRound(g, new RectangleF(cr.X + 2, cr.Y + 2, cr.Width - 4, cr.Height - 4), 7f, Color.FromArgb(196, 62, 62));
+            float cx = cr.X + cr.Width / 2f, cy = cr.Y + cr.Height / 2f;
+            using (Pen pen = new Pen(_closeHover == 1 ? Color.White : Theme.Muted, 1.3f))
             {
-                Theme.Label(g, "绘制区域", f, Theme.Muted, 24, 74);
-                Theme.Label(g, "行为", f, Theme.Muted, 24, 202);
-                Theme.Label(g, "压感来源", f, Theme.Muted, 24, 286);
-                Theme.Label(g, "启动与托盘", f, Theme.Muted, 24, 360);
-                Theme.Label(g, "快捷键", f, Theme.Muted, 24, 456);
+                g.DrawLine(pen, cx - 4, cy - 4, cx + 4, cy + 4);
+                g.DrawLine(pen, cx + 4, cy - 4, cx - 4, cy + 4);
             }
 
-            // current target
+            using (Font f = Theme.Font(8.5f, FontStyle.Regular))
+            {
+                Theme.Label(g, "绘制区域", f, Theme.Muted, 24, 54);
+                Theme.Label(g, "行为", f, Theme.Muted, 24, 174);
+                Theme.Label(g, "压感来源", f, Theme.Muted, 24, 258);
+                Theme.Label(g, "启动与托盘", f, Theme.Muted, 24, 324);
+                Theme.Label(g, "快捷键", f, Theme.Muted, 24, 416);
+            }
+
+            // current target status
             Rectangle rect = _controller.CurrentTarget;
             string kind = _controller.Settings.TargetMode == 0 ? "整个显示器"
                         : (_controller.Settings.TargetMode == 1 ? "窗口区域" : "自定义区域");
-            using (Font f = Theme.Font(8.2f, FontStyle.Regular))
+            using (Font f = Theme.Font(8.1f, FontStyle.Regular))
             {
-                Color c = _status.Length > 0 && _status.IndexOf("请") >= 0 ? Theme.Warn : Theme.Dim;
+                Color c = _status.Length > 0 && (_status.IndexOf("请") >= 0 || _status.IndexOf("失败") >= 0) ? Theme.Warn : Theme.Dim;
                 string text = _status.Length > 0 ? _status : ("当前：" + kind + "  " + rect.Width + " × " + rect.Height);
-                Theme.Label(g, text, f, c, 24, 176);
-            }
-
-            using (Font f = Theme.Font(8.6f, FontStyle.Regular))
-            {
-                Theme.Label(g, "开关数位板", f, Theme.Muted, 24, 486);
-                Theme.Label(g, "暂停画笔", f, Theme.Muted, 24, 518);
-                Theme.Label(g, "切换定位", f, Theme.Muted, 24, 550);
-                Theme.Label(g, "切换模式", f, Theme.Muted, 24, 582);
+                Theme.Label(g, text, f, c, 24, 149);
             }
 
             if (_controller.Settings.PressureMode == 1)
             {
-                using (Font f = Theme.Font(8.2f, FontStyle.Regular))
-                    Theme.Label(g, "笔速越慢，压感越大", f, Theme.Dim, 240, 286);
+                using (Font f = Theme.Font(8.1f, FontStyle.Regular))
+                    Theme.TextRight(g, "笔速越慢，压感越大", f, Theme.Dim, W - 24, 258);
+            }
+            else if (_controller.Settings.PressureMode == 2)
+            {
+                using (Font f = Theme.Font(8.1f, FontStyle.Regular))
+                    Theme.TextRight(g, "读取触控板压力 / 接触面积", f, Theme.Good, W - 24, 258);
+            }
+
+            using (Font f = Theme.Font(8.5f, FontStyle.Regular))
+            {
+                Theme.Label(g, "开关数位板", f, Theme.Muted, 24, 443);
+                Theme.Label(g, "暂停画笔", f, Theme.Muted, 24, 475);
+                Theme.Label(g, "切换定位", f, Theme.Muted, 24, 507);
+                Theme.Label(g, "切换模式", f, Theme.Muted, 24, 539);
             }
 
             using (Pen p = new Pen(Theme.CardBorder, 1f))
             {
-                g.DrawLine(p, 24, 442, 416, 442);
-                g.DrawLine(p, 24, 610, 416, 610);
+                g.DrawLine(p, 24, 405, W - 24, 405);
+                g.DrawLine(p, 24, 574, W - 24, 574);
             }
 
-            bool conflict = false;
-            for (int i = 1; i <= 4; i++) if (!_controller.HotkeyOk[i]) conflict = true;
-
-            using (Font f = Theme.Font(8.2f, FontStyle.Regular))
+            bool conflict = _controller.HasHotkeyConflict;
+            using (Font f = Theme.Font(8.1f, FontStyle.Regular))
             {
                 if (conflict)
-                    Theme.Label(g, "有快捷键注册失败（可能被其他程序占用或重复），换一个组合", f, Theme.Warn, 24, 660);
+                    Theme.Label(g, "橙色框快捷键注册失败（被占用或重复），点方框换一个组合", f, Theme.Warn, 24, 636);
                 else
-                    Theme.Label(g, "点方框，再按下新的组合键即可修改；Esc 取消", f, Theme.Dim, 24, 660);
+                    Theme.Label(g, "点方框后直接按组合键即可修改；Esc 取消", f, Theme.Dim, 24, 636);
             }
         }
     }

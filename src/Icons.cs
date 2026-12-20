@@ -1,19 +1,19 @@
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Windows.Forms;
 
 namespace TouchpadTablet
 {
+    internal enum TrayState { Off = 0, Active = 1, Paused = 2 }
+
     internal static class TrayIcon
     {
-        private static Icon _on;
-        private static Icon _off;
+        private static readonly Icon[] _cache = new Icon[3];
 
-        public static Icon Build(bool enabled)
+        public static Icon Build(TrayState state)
         {
-            if (enabled && _on != null) return _on;
-            if (!enabled && _off != null) return _off;
+            int idx = (int)state;
+            if (_cache[idx] != null) return _cache[idx];
 
             Bitmap bmp = new Bitmap(32, 32);
             using (Graphics g = Graphics.FromImage(bmp))
@@ -22,8 +22,23 @@ namespace TouchpadTablet
                 g.Clear(Color.Transparent);
 
                 RectangleF r = new RectangleF(1, 1, 30, 30);
-                Color top = enabled ? Color.FromArgb(96, 158, 255) : Color.FromArgb(96, 102, 116);
-                Color bottom = enabled ? Color.FromArgb(52, 96, 196) : Color.FromArgb(70, 76, 88);
+                Color top, bottom;
+                if (state == TrayState.Active)
+                {
+                    top = Color.FromArgb(96, 158, 255);
+                    bottom = Color.FromArgb(52, 96, 196);
+                }
+                else if (state == TrayState.Paused)
+                {
+                    top = Color.FromArgb(255, 190, 78);
+                    bottom = Color.FromArgb(204, 130, 34);
+                }
+                else
+                {
+                    top = Color.FromArgb(96, 102, 116);
+                    bottom = Color.FromArgb(70, 76, 88);
+                }
+
                 using (LinearGradientBrush b = new LinearGradientBrush(r, top, bottom, 45f))
                 using (GraphicsPath p = Theme.Round(r, 8f))
                     g.FillPath(b, p);
@@ -42,10 +57,20 @@ namespace TouchpadTablet
             }
 
             IntPtr handle = bmp.GetHicon();
-            Icon icon = Icon.FromHandle(handle);
-            if (enabled) _on = icon; else _off = icon;
-            bmp.Dispose();
-            return icon;
+            Icon cloned;
+            try
+            {
+                using (Icon temp = Icon.FromHandle(handle))
+                    cloned = (Icon)temp.Clone();
+            }
+            finally
+            {
+                Native.DestroyIcon(handle);
+                bmp.Dispose();
+            }
+
+            _cache[idx] = cloned;
+            return cloned;
         }
     }
 }
